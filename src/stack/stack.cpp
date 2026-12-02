@@ -1,7 +1,6 @@
 #include "stack.h"
 
 #include <cstddef>
-#include <utility>
 
 #include "corerror.h"
 
@@ -9,7 +8,6 @@
 #define _countof(array) (sizeof(array) / sizeof((array)[0]))
 #endif
 
-constexpr ULONG kMaxSignatureParams = 1024;
 constexpr size_t kMaxGenericParams = 256;
 
 static std::wstring FromMetadata(const WCHAR* s)
@@ -99,26 +97,6 @@ static std::wstring StripArity(const std::wstring& name)
     return tick == std::wstring::npos ? name : name.substr(0, tick);
 }
 
-static std::wstring TypeDefFullName(IMetaDataImport2* import, mdTypeDef typeDef)
-{
-    WCHAR buf[1024] = {};
-    ULONG len = 0;
-    DWORD flags = 0;
-    mdToken extends = 0;
-    if (FAILED(import->GetTypeDefProps(typeDef, buf, _countof(buf), &len, &flags, &extends)))
-    {
-        return L"<unknown>";
-    }
-
-    std::wstring name = StripArity(FromMetadata(buf));
-    mdTypeDef enclosing = mdTypeDefNil;
-    if (SUCCEEDED(import->GetNestedClassProps(typeDef, &enclosing)) && enclosing != mdTypeDefNil)
-    {
-        return TypeDefFullName(import, enclosing) + L"+" + name;
-    }
-    return name;
-}
-
 static std::wstring TypeDefLocalName(IMetaDataImport2* import, mdTypeDef typeDef)
 {
     WCHAR buf[1024] = {};
@@ -126,18 +104,6 @@ static std::wstring TypeDefLocalName(IMetaDataImport2* import, mdTypeDef typeDef
     DWORD flags = 0;
     mdToken extends = 0;
     if (FAILED(import->GetTypeDefProps(typeDef, buf, _countof(buf), &len, &flags, &extends)))
-    {
-        return L"<unknown>";
-    }
-    return StripArity(FromMetadata(buf));
-}
-
-static std::wstring TypeRefFullName(IMetaDataImport2* import, mdTypeRef typeRef)
-{
-    WCHAR buf[1024] = {};
-    ULONG len = 0;
-    mdToken scope = 0;
-    if (FAILED(import->GetTypeRefProps(typeRef, &scope, buf, _countof(buf), &len)))
     {
         return L"<unknown>";
     }
@@ -271,313 +237,9 @@ static const wchar_t* PrimitiveTypeName(ULONG et)
     }
 }
 
-static std::vector<std::wstring> ParamNames(IMetaDataImport2* import, mdMethodDef method, size_t slots)
-{
-    std::vector<std::wstring> names(slots);
-    HCORENUM en = nullptr;
-    mdParamDef params[32];
-    for (;;)
-    {
-        ULONG got = 0;
-        if (FAILED(import->EnumParams(&en, method, params, _countof(params), &got)) || got == 0)
-        {
-            break;
-        }
-        for (ULONG i = 0; i < got; ++i)
-        {
-            WCHAR buf[256] = {};
-            ULONG seq = 0;
-            ULONG len = 0;
-            mdMethodDef owner = 0;
-            DWORD attrs = 0;
-            DWORD cplusType = 0;
-            UVCP_CONSTANT value = nullptr;
-            ULONG valueLen = 0;
-            if (SUCCEEDED(import->GetParamProps(params[i], &owner, &seq, buf, _countof(buf), &len, &attrs, &cplusType, &value, &valueLen)) && seq < slots)
-            {
-                names[seq] = FromMetadata(buf);
-            }
-        }
-    }
-    if (en)
-    {
-        import->CloseEnum(en);
-    }
-    return names;
-}
+static std::wstring ClassNameImpl(ICorProfilerInfo2* info, ClassID classId);
 
-class SignatureReader
-{
-public:
-    SignatureReader(IMetaDataImport2* import, PCCOR_SIGNATURE sig, ULONG size, const std::vector<std::wstring>& classParams, const std::vector<std::wstring>& methodParams)
-        : import_(import), cur_(sig), end_(sig + size), classParams_(classParams), methodParams_(methodParams)
-    {
-    }
-
-    bool ok() const
-    {
-        return ok_;
-    }
-
-    BYTE ReadByte()
-    {
-        if (cur_ >= end_)
-        {
-            ok_ = false;
-            return 0;
-        }
-        return *cur_++;
-    }
-
-    BYTE PeekByte() const
-    {
-        return cur_ < end_ ? *cur_ : 0;
-    }
-
-    ULONG ReadCompressed()
-    {
-        BYTE b = ReadByte();
-        if (!ok_)
-        {
-            return 0;
-        }
-        if ((b & 0x80) == 0)
-        {
-            return b;
-        }
-        if ((b & 0xC0) == 0x80)
-        {
-            BYTE b1 = ReadByte();
-            return (static_cast<ULONG>(b & 0x3F) << 8) | b1;
-        }
-        if ((b & 0xE0) == 0xC0)
-        {
-            BYTE b1 = ReadByte();
-            BYTE b2 = ReadByte();
-            BYTE b3 = ReadByte();
-            return (static_cast<ULONG>(b & 0x1F) << 24) | (static_cast<ULONG>(b1) << 16) | (static_cast<ULONG>(b2) << 8) | b3;
-        }
-        ok_ = false;
-        return 0;
-    }
-
-    std::wstring ReadTypeDefOrRef()
-    {
-        ULONG coded = ReadCompressed();
-        if (!ok_)
-        {
-            return L"";
-        }
-        return NameFromCoded(coded, std::vector<std::wstring>());
-    }
-
-    std::wstring ReadType()
-    {
-        BYTE et = ReadByte();
-        if (!ok_)
-        {
-            return L"";
-        }
-
-        if (const wchar_t* primitive = PrimitiveTypeName(et))
-        {
-            return primitive;
-        }
-
-        switch (et)
-        {
-        case ELEMENT_TYPE_CLASS:
-        case ELEMENT_TYPE_VALUETYPE:
-            return ReadTypeDefOrRef();
-
-        case ELEMENT_TYPE_VAR:
-        {
-            ULONG index = ReadCompressed();
-            if (index < classParams_.size())
-            {
-                return classParams_[index];
-            }
-            return L"!" + std::to_wstring(index);
-        }
-        case ELEMENT_TYPE_MVAR:
-        {
-            ULONG index = ReadCompressed();
-            if (index < methodParams_.size())
-            {
-                return methodParams_[index];
-            }
-            return L"!!" + std::to_wstring(index);
-        }
-
-        case ELEMENT_TYPE_GENERICINST:
-        {
-            ReadByte();
-            ULONG coded = ReadCompressed();
-            ULONG argCount = ReadCompressed();
-            std::vector<std::wstring> args;
-            for (ULONG i = 0; i < argCount && ok_; ++i)
-            {
-                args.push_back(ReadType());
-            }
-            if (!ok_)
-            {
-                return L"";
-            }
-            return NameFromCoded(coded, args);
-        }
-
-        case ELEMENT_TYPE_SZARRAY:
-            return ReadType() + L"[]";
-
-        case ELEMENT_TYPE_ARRAY:
-        {
-            std::wstring elem = ReadType();
-            ULONG rank = ReadCompressed();
-            if (!ok_ || rank == 0 || rank > 32)
-            {
-                ok_ = false;
-                return L"";
-            }
-            ULONG sizes = ReadCompressed();
-            for (ULONG i = 0; i < sizes && ok_; ++i)
-            {
-                ReadCompressed();
-            }
-            ULONG lower = ReadCompressed();
-            for (ULONG i = 0; i < lower && ok_; ++i)
-            {
-                ReadCompressed();
-            }
-            std::wstring dims = L"[";
-            for (ULONG i = 1; i < rank; ++i)
-            {
-                dims += L",";
-            }
-            dims += L"]";
-            return elem + dims;
-        }
-
-        case ELEMENT_TYPE_BYREF:
-            return ReadType() + L"&";
-        case ELEMENT_TYPE_PTR:
-            return ReadType() + L"*";
-        case ELEMENT_TYPE_PINNED:
-            return ReadType();
-
-        case ELEMENT_TYPE_CMOD_OPT:
-        case ELEMENT_TYPE_CMOD_REQD:
-            ReadCompressed();
-            return ReadType();
-
-        case ELEMENT_TYPE_FNPTR:
-            return ReadFunctionPointer();
-
-        default:
-            ok_ = false;
-            return L"";
-        }
-    }
-
-private:
-    std::wstring NameFromCoded(ULONG coded, const std::vector<std::wstring>& genericArgs)
-    {
-        ULONG rid = coded >> 2;
-        switch (coded & 0x3)
-        {
-        case 0:
-        {
-            mdTypeDef td = static_cast<mdTypeDef>(mdtTypeDef | rid);
-            return genericArgs.empty() ? TypeDefFullName(import_, td) : NestedName(import_, td, genericArgs, false);
-        }
-        case 1:
-            return TypeRefFullName(import_, static_cast<mdTypeRef>(mdtTypeRef | rid)) + Angle(genericArgs);
-        case 2:
-            return TypeSpecName(static_cast<mdTypeSpec>(mdtTypeSpec | rid)) + Angle(genericArgs);
-        default:
-            ok_ = false;
-            return L"";
-        }
-    }
-
-    std::wstring ReadFunctionPointer()
-    {
-        BYTE callConv = ReadByte();
-        if (callConv & IMAGE_CEE_CS_CALLCONV_GENERIC)
-        {
-            ReadCompressed();
-        }
-        ULONG count = ReadCompressed();
-        if (!ok_ || count > kMaxSignatureParams)
-        {
-            ok_ = false;
-            return L"";
-        }
-
-        std::wstring prefix = L"delegate*";
-        switch (callConv & 0x0F)
-        {
-        case 0x1:
-            prefix += L" unmanaged[Cdecl]";
-            break;
-        case 0x2:
-            prefix += L" unmanaged[Stdcall]";
-            break;
-        case 0x3:
-            prefix += L" unmanaged[Thiscall]";
-            break;
-        case 0x4:
-            prefix += L" unmanaged[Fastcall]";
-            break;
-        case 0x9:
-            prefix += L" unmanaged";
-            break;
-        default:
-            break;
-        }
-
-        std::wstring ret = ReadType();
-        std::vector<std::wstring> parts;
-        for (ULONG i = 0; i < count && ok_; ++i)
-        {
-            if (PeekByte() == ELEMENT_TYPE_SENTINEL)
-            {
-                ReadByte();
-            }
-            parts.push_back(ReadType());
-        }
-        parts.push_back(ret);
-        return prefix + Angle(parts);
-    }
-
-    std::wstring TypeSpecName(mdTypeSpec spec)
-    {
-        PCCOR_SIGNATURE sig = nullptr;
-        ULONG size = 0;
-        if (FAILED(import_->GetTypeSpecFromToken(spec, &sig, &size)))
-        {
-            ok_ = false;
-            return L"";
-        }
-        SignatureReader nested(import_, sig, size, classParams_, methodParams_);
-        std::wstring name = nested.ReadType();
-        if (!nested.ok())
-        {
-            ok_ = false;
-        }
-        return name;
-    }
-
-    IMetaDataImport2* import_;
-    PCCOR_SIGNATURE cur_;
-    PCCOR_SIGNATURE end_;
-    const std::vector<std::wstring>& classParams_;
-    const std::vector<std::wstring>& methodParams_;
-    bool ok_ = true;
-};
-
-static std::wstring ClassNameImpl(ICorProfilerInfo2* info, ClassID classId, bool definition);
-
-static bool ArrayClassParts(ICorProfilerInfo2* info, ClassID classId, bool definition, std::wstring& base, std::wstring& suffix)
+static bool ArrayClassParts(ICorProfilerInfo2* info, ClassID classId, std::wstring& base, std::wstring& suffix)
 {
     CorElementType elemType = ELEMENT_TYPE_END;
     ClassID elemClass = 0;
@@ -596,7 +258,7 @@ static bool ArrayClassParts(ICorProfilerInfo2* info, ClassID classId, bool defin
 
     std::wstring innerBase;
     std::wstring innerSuffix;
-    if (elemClass != 0 && ArrayClassParts(info, elemClass, definition, innerBase, innerSuffix))
+    if (elemClass != 0 && ArrayClassParts(info, elemClass, innerBase, innerSuffix))
     {
         base = innerBase;
         suffix = dims + innerSuffix;
@@ -613,7 +275,7 @@ static bool ArrayClassParts(ICorProfilerInfo2* info, ClassID classId, bool defin
     }
     else if (elemClass != 0)
     {
-        base = ClassNameImpl(info, elemClass, definition);
+        base = ClassNameImpl(info, elemClass);
     }
     else if (const wchar_t* primitive = PrimitiveTypeName(elemType))
     {
@@ -627,18 +289,18 @@ static bool ArrayClassParts(ICorProfilerInfo2* info, ClassID classId, bool defin
     return true;
 }
 
-static std::wstring ArrayClassName(ICorProfilerInfo2* info, ClassID classId, bool definition)
+static std::wstring ArrayClassName(ICorProfilerInfo2* info, ClassID classId)
 {
     std::wstring base;
     std::wstring suffix;
-    if (!ArrayClassParts(info, classId, definition, base, suffix))
+    if (!ArrayClassParts(info, classId, base, suffix))
     {
         return L"<array>";
     }
     return base + suffix;
 }
 
-static std::wstring ClassNameImpl(ICorProfilerInfo2* info, ClassID classId, bool definition)
+static std::wstring ClassNameImpl(ICorProfilerInfo2* info, ClassID classId)
 {
     ModuleID moduleId = 0;
     mdTypeDef typeDef = mdTypeDefNil;
@@ -648,7 +310,7 @@ static std::wstring ClassNameImpl(ICorProfilerInfo2* info, ClassID classId, bool
     HRESULT hr = info->GetClassIDInfo2(classId, &moduleId, &typeDef, &parent, 0, &argCount, nullptr);
     if (hr == CORPROF_E_CLASSID_IS_ARRAY)
     {
-        return ArrayClassName(info, classId, definition);
+        return ArrayClassName(info, classId);
     }
     if (FAILED(hr))
     {
@@ -672,44 +334,25 @@ static std::wstring ClassNameImpl(ICorProfilerInfo2* info, ClassID classId, bool
     }
 
     std::vector<std::wstring> args;
-    if (!definition)
+    args.reserve(argIds.size());
+    for (ClassID id : argIds)
     {
-        args.reserve(argIds.size());
-        for (ClassID id : argIds)
-        {
-            args.push_back(ClassNameImpl(info, id, false));
-        }
+        args.push_back(ClassNameImpl(info, id));
     }
-    return NestedName(import.get(), typeDef, args, definition);
+    return NestedName(import.get(), typeDef, args, false);
 }
 
 std::wstring GetClassName(ICorProfilerInfo2* info, ClassID classId)
 {
-    return ClassNameImpl(info, classId, false);
+    return ClassNameImpl(info, classId);
 }
 
-std::wstring GetClassDefinitionName(ICorProfilerInfo2* info, ClassID classId)
-{
-    return ClassNameImpl(info, classId, true);
-}
-
-std::wstring GetTypeDefinitionName(IMetaDataImport2* import, mdTypeDef typeDef)
-{
-    return NestedName(import, typeDef, std::vector<std::wstring>(), true);
-}
-
-std::wstring GetTypeSimpleName(IMetaDataImport2* import, mdTypeDef typeDef)
-{
-    return TypeDefLocalName(import, typeDef);
-}
-
-HRESULT GetFunctionInfo(ICorProfilerInfo2* info, FunctionID functionId, FunctionInfo& out, COR_PRF_FRAME_INFO frameInfo)
+HRESULT GetFunctionInfo(ICorProfilerInfo2* info, FunctionID functionId, FunctionInfo& out)
 {
     out = FunctionInfo{};
-    out.functionId = functionId;
 
     ULONG32 typeArgCount = 0;
-    HRESULT hr = info->GetFunctionInfo2(functionId, frameInfo, &out.classId, &out.moduleId, &out.token, 0, &typeArgCount, nullptr);
+    HRESULT hr = info->GetFunctionInfo2(functionId, 0, &out.classId, &out.moduleId, &out.token, 0, &typeArgCount, nullptr);
     if (FAILED(hr))
     {
         return hr;
@@ -717,7 +360,7 @@ HRESULT GetFunctionInfo(ICorProfilerInfo2* info, FunctionID functionId, Function
     std::vector<ClassID> typeArgIds(typeArgCount);
     if (typeArgCount > 0)
     {
-        hr = info->GetFunctionInfo2(functionId, frameInfo, &out.classId, &out.moduleId, &out.token, typeArgCount, &typeArgCount, typeArgIds.data());
+        hr = info->GetFunctionInfo2(functionId, 0, &out.classId, &out.moduleId, &out.token, typeArgCount, &typeArgCount, typeArgIds.data());
         if (FAILED(hr))
         {
             return hr;
@@ -725,7 +368,7 @@ HRESULT GetFunctionInfo(ICorProfilerInfo2* info, FunctionID functionId, Function
     }
     for (ClassID id : typeArgIds)
     {
-        out.methodTypeArgs.push_back(ClassNameImpl(info, id, false));
+        out.methodTypeArgs.push_back(ClassNameImpl(info, id));
     }
 
     MetaDataHolder import(info, out.moduleId);
@@ -737,58 +380,15 @@ HRESULT GetFunctionInfo(ICorProfilerInfo2* info, FunctionID functionId, Function
     WCHAR nameBuf[512] = {};
     ULONG nameLen = 0;
     mdTypeDef owner = mdTypeDefNil;
-    DWORD attrs = 0;
-    PCCOR_SIGNATURE sig = nullptr;
-    ULONG sigSize = 0;
-    ULONG codeRva = 0;
-    DWORD implFlags = 0;
-    hr = import->GetMethodProps(out.token, &owner, nameBuf, _countof(nameBuf), &nameLen, &attrs, &sig, &sigSize, &codeRva, &implFlags);
+    hr = import->GetMethodProps(out.token, &owner, nameBuf, _countof(nameBuf), &nameLen, nullptr, nullptr, nullptr, nullptr, nullptr);
     if (FAILED(hr))
     {
         return hr;
     }
 
     out.methodName = FromMetadata(nameBuf);
-    out.isStatic = (attrs & mdStatic) != 0;
-    out.classDefinition = GetTypeDefinitionName(import.get(), owner);
-    out.className = out.classId != 0 ? ClassNameImpl(info, out.classId, false) : out.classDefinition;
-
-    std::vector<std::wstring> classParams = GenericParamNames(import.get(), owner);
-    out.methodTypeParams = GenericParamNames(import.get(), out.token);
-
-    SignatureReader reader(import.get(), sig, sigSize, classParams, out.methodTypeParams);
-    BYTE callConv = reader.ReadByte();
-    if (callConv & IMAGE_CEE_CS_CALLCONV_GENERIC)
-    {
-        reader.ReadCompressed();
-    }
-    ULONG paramCount = reader.ReadCompressed();
-    if (!reader.ok() || paramCount > kMaxSignatureParams)
-    {
-        return E_FAIL;
-    }
-
-    out.returnType = reader.ReadType();
-    std::vector<std::wstring> paramNames = ParamNames(import.get(), out.token, paramCount + 1);
-
-    for (ULONG i = 0; i < paramCount && reader.ok(); ++i)
-    {
-        if (reader.PeekByte() == ELEMENT_TYPE_SENTINEL)
-        {
-            reader.ReadByte();
-        }
-        ArgumentInfo arg;
-        arg.type = reader.ReadType();
-        arg.name = paramNames[i + 1];
-        out.args.push_back(std::move(arg));
-    }
-
-    return reader.ok() ? S_OK : E_FAIL;
-}
-
-std::wstring GetFunctionName(const FunctionInfo& fn)
-{
-    return fn.methodName;
+    out.className = out.classId != 0 ? ClassNameImpl(info, out.classId) : NestedName(import.get(), owner, std::vector<std::wstring>(), true);
+    return S_OK;
 }
 
 std::wstring GetFunctionFullName(const FunctionInfo& fn)
@@ -801,44 +401,4 @@ std::wstring GetFunctionFullName(const FunctionInfo& fn)
     name += fn.methodName;
     name += Angle(fn.methodTypeArgs);
     return name;
-}
-
-std::wstring GetFunctionDefinition(const FunctionInfo& fn)
-{
-    std::wstring def;
-    if (fn.isStatic)
-    {
-        def += L"static ";
-    }
-    def += fn.returnType + L" ";
-    if (!fn.classDefinition.empty())
-    {
-        def += fn.classDefinition + L".";
-    }
-    def += fn.methodName + Angle(fn.methodTypeParams);
-    def += L"(" + GetFunctionArgsString(fn) + L")";
-    return def;
-}
-
-std::vector<ArgumentInfo> GetFunctionArgs(const FunctionInfo& fn)
-{
-    return fn.args;
-}
-
-std::wstring GetFunctionArgsString(const FunctionInfo& fn)
-{
-    std::wstring out;
-    for (size_t i = 0; i < fn.args.size(); ++i)
-    {
-        if (i > 0)
-        {
-            out += L", ";
-        }
-        out += fn.args[i].type;
-        if (!fn.args[i].name.empty())
-        {
-            out += L" " + fn.args[i].name;
-        }
-    }
-    return out;
 }
