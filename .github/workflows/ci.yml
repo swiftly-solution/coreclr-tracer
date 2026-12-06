@@ -56,10 +56,10 @@ jobs:
           $env:CORECLR_PROFILER_PATH = $dll
 
           Write-Host "=== Release ==="
-          dotnet test/bin/Release/net10.0/Test.dll
+          dotnet exec .\test\bin\Release\net10.0\Test.dll
 
           Write-Host "=== Debug ==="
-          dotnet test/bin/Debug/net10.0/Test.dll
+          dotnet exec .\test\bin\Debug\net10.0\Test.dll
 
   linux-steamrt3-build:
     runs-on: ubuntu-latest
@@ -75,6 +75,8 @@ jobs:
           xmake-version: latest
 
       - name: Build coreclr-tracer (SteamRT3 gcc-14 Release)
+        env:
+          XMAKE_ROOT: y
         run: |
           xmake f -P . -m release --cc=gcc-14 --cxx=g++-14 --ld=g++-14 --sh=g++-14 -y
           xmake build -P . -v -y
@@ -133,7 +135,7 @@ jobs:
           export CORECLR_PROFILER_PATH="$SO"
 
           echo "=== Release ==="
-          dotnet test/bin/Release/net10.0/Test.dll
+          dotnet exec ./test/bin/Release/net10.0/Test.dll
 
           echo "=== Debug ==="
-          dotnet test/bin/Debug/net10.0/Test.dll
+          dotnet exec ./test/bin/Debug/net10.0/Test.dll
