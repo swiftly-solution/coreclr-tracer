@@ -42,8 +42,8 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet build test/Test.csproj -c Release
-          dotnet build test/Test.csproj -c Debug
+          dotnet build test/Test.csproj -c Release -o test-out/release
+          dotnet build test/Test.csproj -c Debug -o test-out/debug
 
       - name: Run Test.csproj under coreclr-tracer.dll (Release + Debug)
         shell: pwsh
@@ -56,10 +56,10 @@ jobs:
           $env:CORECLR_PROFILER_PATH = $dll
 
           Write-Host "=== Release ==="
-          dotnet exec .\test\bin\Release\net10.0\Test.dll
+          dotnet exec .\test-out\release\Test.dll
 
           Write-Host "=== Debug ==="
-          dotnet exec .\test\bin\Debug\net10.0\Test.dll
+          dotnet exec .\test-out\debug\Test.dll
 
   linux-steamrt3-build:
     runs-on: ubuntu-latest
@@ -91,7 +91,7 @@ jobs:
             exit 1
           fi
           readelf -V "$SO"
-          if objdump -d "$SO" | grep -E '\b(vmov|vpxor|vpadd|vzero|tzcnt|lzcnt|popcnt|andn|bextr|shrx|shlx|sarx|zmm|ymm)'; then
+          if objdump -d "$SO" | grep -E '\b(vmov[a-z0-9]*|vpxor[a-z0-9]*|vpadd[a-z0-9]*|vzero[a-z0-9]*|tzcnt|lzcnt|popcnt|andn|bextr|shrx|shlx|sarx|zmm[0-9]+|ymm[0-9]+)\b'; then
             echo "ERROR: non-baseline x86-64 instructions detected!"
             exit 1
           fi
@@ -123,8 +123,8 @@ jobs:
 
       - name: Build Test.csproj (Release + Debug)
         run: |
-          dotnet build test/Test.csproj -c Release
-          dotnet build test/Test.csproj -c Debug
+          dotnet build test/Test.csproj -c Release -o test-out/release
+          dotnet build test/Test.csproj -c Debug -o test-out/debug
 
       - name: Run Test.csproj against SteamRT3 build (Release + Debug)
         run: |
@@ -135,7 +135,7 @@ jobs:
           export CORECLR_PROFILER_PATH="$SO"
 
           echo "=== Release ==="
-          dotnet exec ./test/bin/Release/net10.0/Test.dll
+          dotnet exec ./test-out/release/Test.dll
 
           echo "=== Debug ==="
-          dotnet exec ./test/bin/Debug/net10.0/Test.dll
+          dotnet exec ./test-out/debug/Test.dll
