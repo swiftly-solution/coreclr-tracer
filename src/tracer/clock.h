@@ -4,35 +4,54 @@
 #include <chrono>
 #include <cstdint>
 
-#ifdef _WIN32
+#if defined(_WIN32)
 #include <intrin.h>
+#elif defined(__x86_64__)
+#include <cpuid.h>
+#include <x86intrin.h>
 #endif
 
 const auto g_start = std::chrono::steady_clock::now();
 
-static uint64_t ChronoNs()
+static inline uint64_t ChronoNs()
 {
     auto elapsed = std::chrono::steady_clock::now() - g_start;
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__x86_64__)
 
 static bool HasInvariantTsc()
 {
-    int regs[4];
+#ifdef _WIN32
+    int regs[4] = {};
     __cpuid(regs, static_cast<int>(0x80000000));
     if (static_cast<unsigned>(regs[0]) < 0x80000007u)
     {
         return false;
     }
     __cpuid(regs, static_cast<int>(0x80000007));
-    return (regs[3] >> 8) & 1;
+    return ((static_cast<unsigned>(regs[3]) >> 8) & 1u) != 0;
+#else
+    unsigned eax = 0;
+    unsigned ebx = 0;
+    unsigned ecx = 0;
+    unsigned edx = 0;
+    if (!__get_cpuid(0x80000000u, &eax, &ebx, &ecx, &edx) || eax < 0x80000007u)
+    {
+        return false;
+    }
+    if (!__get_cpuid(0x80000007u, &eax, &ebx, &ecx, &edx))
+    {
+        return false;
+    }
+    return ((edx >> 8) & 1u) != 0;
+#endif
 }
 
 const bool g_useTsc = HasInvariantTsc();
 
-static uint64_t Ticks()
+static inline uint64_t Ticks()
 {
     return g_useTsc ? __rdtsc() : ChronoNs();
 }
@@ -67,21 +86,34 @@ struct Calib
         {
             return g_loadAnchor.ns;
         }
-        uint64_t high;
-        uint64_t remainder;
-        uint64_t low = _umul128(ticks - g_loadAnchor.tsc, now.ns - g_loadAnchor.ns, &high);
-        return g_loadAnchor.ns + _udiv128(high, low, now.tsc - g_loadAnchor.tsc, &remainder);
+        uint64_t dt = ticks - g_loadAnchor.tsc;
+        uint64_t dn = now.ns - g_loadAnchor.ns;
+        uint64_t dTsc = now.tsc - g_loadAnchor.tsc;
+#ifdef _WIN32
+        uint64_t high = 0;
+        uint64_t remainder = 0;
+        uint64_t low = _umul128(dt, dn, &high);
+        if (high >= dTsc)
+        {
+            return now.ns;
+        }
+        return g_loadAnchor.ns + _udiv128(high, low, dTsc, &remainder);
+#else
+        return g_loadAnchor.ns + static_cast<uint64_t>((static_cast<unsigned __int128>(dt) * dn) / dTsc);
+#endif
     }
 };
 
-static Calib MakeCalib()
+static inline Calib MakeCalib()
 {
     return Calib{g_useTsc ? SampleAnchor() : Anchor{}};
 }
 
 #else
 
-static uint64_t Ticks()
+const bool g_useTsc = false;
+
+static inline uint64_t Ticks()
 {
     return ChronoNs();
 }
@@ -94,7 +126,7 @@ struct Calib
     }
 };
 
-static Calib MakeCalib()
+static inline Calib MakeCalib()
 {
     return {};
 }

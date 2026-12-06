@@ -12,6 +12,27 @@ constexpr size_t kVarintMaxBytes64 = 10;
 
 inline uint8_t* WriteVarint(uint8_t* out, uint64_t value)
 {
+    if (value <= kVarintValueMask)
+    {
+        *out = static_cast<uint8_t>(value);
+        return out + 1;
+    }
+    while (value > kVarintValueMask)
+    {
+        *out++ = static_cast<uint8_t>(value & kVarintValueMask) | kVarintContinueFlag;
+        value >>= kVarintBitsPerByte;
+    }
+    *out++ = static_cast<uint8_t>(value);
+    return out;
+}
+
+inline uint8_t* WriteVarint32(uint8_t* out, uint32_t value)
+{
+    if (value <= kVarintValueMask)
+    {
+        *out = static_cast<uint8_t>(value);
+        return out + 1;
+    }
     while (value > kVarintValueMask)
     {
         *out++ = static_cast<uint8_t>(value & kVarintValueMask) | kVarintContinueFlag;

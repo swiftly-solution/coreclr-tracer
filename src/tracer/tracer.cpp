@@ -9,21 +9,93 @@
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
 #define NOMINMAX
+#include <intrin.h>
 #include <windows.h>
 #else
 #include <sys/syscall.h>
 #include <unistd.h>
+#ifdef __x86_64__
+#include <immintrin.h>
+#endif
+#if defined(__linux__) && defined(__has_include)
+#if __has_include(<linux/membarrier.h>)
+#include <linux/membarrier.h>
+#endif
+#endif
+#ifndef MEMBARRIER_CMD_PRIVATE_EXPEDITED
+#define MEMBARRIER_CMD_PRIVATE_EXPEDITED (1 << 3)
+#endif
+#ifndef MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
+#define MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED (1 << 4)
+#endif
 #endif
 
-constexpr size_t kRingSize = 1 << 14;
-constexpr size_t kRingMask = kRingSize - 1;
+static_assert(sizeof(std::atomic<uint8_t>) == 1, "g_tracerFastFlags must be 1 byte for ELT3 asm");
+static_assert(std::atomic<uint8_t>::is_always_lock_free, "g_tracerFastFlags must be lock-free");
 
-static uint32_t CurrentOsThreadId()
+extern "C"
+{
+    TRACER_ASM_DATA_ATTR std::atomic<uint8_t> g_tracerFastFlags{g_useTsc ? uint8_t{0} : uint8_t{2}};
+    TRACER_ASM_TLS_ATTR ThreadState* g_tlState = nullptr;
+}
+
+static inline void CpuPause()
+{
+#if defined(_WIN32) || defined(__x86_64__)
+    _mm_pause();
+#endif
+}
+
+static bool InitAsymmetricBarrier()
+{
+#ifdef _WIN32
+    return true;
+#elif defined(__linux__) && defined(SYS_membarrier)
+    return syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0;
+#else
+    return false;
+#endif
+}
+
+static const bool g_hasAsymmetricBarrier = InitAsymmetricBarrier();
+
+#ifdef _WIN32
+#define TRACER_NOINLINE __declspec(noinline)
+#else
+#define TRACER_NOINLINE __attribute__((noinline))
+#endif
+
+static inline void AsymmetricWriterFence()
+{
+    if (g_hasAsymmetricBarrier) [[likely]]
+    {
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
+    else
+    {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+}
+
+static void AsymmetricHeavyBarrier()
+{
+#ifdef _WIN32
+    FlushProcessWriteBuffers();
+#elif defined(__linux__) && defined(SYS_membarrier)
+    if (g_hasAsymmetricBarrier)
+    {
+        syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0);
+    }
+#endif
+}
+
+static uint32_t QueryOsThreadId()
 {
 #ifdef _WIN32
     return GetCurrentThreadId();
@@ -32,90 +104,145 @@ static uint32_t CurrentOsThreadId()
 #endif
 }
 
-struct Slot
+static std::mutex g_statesMutex;
+static std::vector<ThreadState*> g_states;
+static std::vector<ThreadState*> g_freeStates;
+
+static void ReleaseThreadState(ThreadState* state)
 {
-    std::atomic<uint64_t> seq{0};
-    Event ev{};
-};
+    state->depth.store(0, std::memory_order_release);
+    state->osThreadId.store(0, std::memory_order_release);
+    state->unwindPop = 0;
 
-struct Ring
+    std::lock_guard<std::mutex> lock(g_statesMutex);
+    g_freeStates.push_back(state);
+}
+
+struct ThreadStateGuard
 {
-    std::atomic<uint64_t> head{0};
-    std::atomic<ProfileBuffer*> profile{nullptr};
-    Slot slots[kRingSize];
+    bool armed = false;
 
-    void Push(const Event& e)
+    ~ThreadStateGuard()
     {
-        uint64_t ticket = head.load(std::memory_order_relaxed);
-        Slot& slot = slots[ticket & kRingMask];
-        slot.seq.store(2 * ticket + 1, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_release);
-        slot.ev = e;
-        slot.seq.store(2 * ticket + 2, std::memory_order_release);
-        head.store(ticket + 1, std::memory_order_release);
-    }
-
-    bool Read(uint64_t ticket, Event& out) const
-    {
-        const Slot& slot = slots[ticket & kRingMask];
-        uint64_t before = slot.seq.load(std::memory_order_acquire);
-        if (before != 2 * ticket + 2)
+        if (g_tlState != nullptr)
         {
-            return false;
-        }
-        out = slot.ev;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        return slot.seq.load(std::memory_order_relaxed) == before;
-    }
-};
-
-static std::mutex g_ringsMutex;
-static std::vector<Ring*> g_rings;
-static std::vector<Ring*> g_freeRings;
-
-struct RingGuard
-{
-    Ring* ring = nullptr;
-
-    ~RingGuard()
-    {
-        if (ring != nullptr)
-        {
-            std::lock_guard<std::mutex> lock(g_ringsMutex);
-            g_freeRings.push_back(ring);
-            ring = nullptr;
+            ReleaseThreadState(g_tlState);
+            g_tlState = nullptr;
         }
     }
 };
 
-static thread_local RingGuard tl_guard;
+static thread_local ThreadStateGuard tl_stateGuard;
 
-static Ring* CurrentRing()
+static TRACER_NOINLINE ThreadState* AcquireThreadStateSlow()
 {
-    if (tl_guard.ring == nullptr)
+    uint32_t tid = QueryOsThreadId();
+    ThreadState* state = nullptr;
     {
-        std::lock_guard<std::mutex> lock(g_ringsMutex);
-        if (!g_freeRings.empty())
+        std::lock_guard<std::mutex> lock(g_statesMutex);
+        if (!g_freeStates.empty())
         {
-            tl_guard.ring = g_freeRings.back();
-            g_freeRings.pop_back();
+            state = g_freeStates.back();
+            g_freeStates.pop_back();
         }
         else
         {
-            tl_guard.ring = static_cast<Ring*>(std::calloc(1, sizeof(Ring)));
-            g_rings.push_back(tl_guard.ring);
+            state = new ThreadState();
+            g_states.push_back(state);
         }
     }
-    return tl_guard.ring;
+    state->depth.store(0, std::memory_order_relaxed);
+    state->unwindPop = 0;
+    state->osThreadId.store(tid, std::memory_order_release);
+    tl_stateGuard.armed = true;
+    g_tlState = state;
+    return state;
+}
+
+static inline ThreadState* EnsureThreadState()
+{
+    ThreadState* state = g_tlState;
+    if (state == nullptr) [[unlikely]]
+    {
+        return AcquireThreadStateSlow();
+    }
+    return state;
+}
+
+static inline void PushOpenFrame(ThreadState* state, uint64_t payload, uint64_t ticks)
+{
+    uint32_t d = state->depth.load(std::memory_order_relaxed);
+    if (d < kMaxOpenFrames)
+    {
+        OpenFrame& slot = state->frames[d];
+        uint64_t s = slot.seq.load(std::memory_order_relaxed);
+        slot.seq.store(s + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        slot.payload = payload;
+        slot.ticks = ticks;
+        slot.seq.store(s + 2, std::memory_order_release);
+    }
+    state->depth.store(d + 1, std::memory_order_release);
+}
+
+static inline void PopOpenFrame(ThreadState* state)
+{
+    uint32_t d = state->depth.load(std::memory_order_relaxed);
+    if (d > 0)
+    {
+        state->depth.store(d - 1, std::memory_order_release);
+    }
+}
+
+static void PopUnmanagedToManagedFrame(ThreadState* state, uint64_t functionId)
+{
+    uint32_t d = state->depth.load(std::memory_order_relaxed);
+    if (d == 0)
+    {
+        return;
+    }
+
+    uint32_t visible = d < kMaxOpenFrames ? d : kMaxOpenFrames;
+    if (d <= kMaxOpenFrames)
+    {
+        uint64_t topPayload = state->frames[d - 1].payload;
+        if ((topPayload & 1ULL) != 0 && reinterpret_cast<FnEntry*>(topPayload & ~1ULL)->id == functionId)
+        {
+            state->depth.store(d - 1, std::memory_order_release);
+            return;
+        }
+    }
+
+    for (uint32_t i = visible; i-- > 0;)
+    {
+        uint64_t p = state->frames[i].payload;
+        if ((p & 1ULL) != 0 && reinterpret_cast<FnEntry*>(p & ~1ULL)->id == functionId)
+        {
+            for (uint32_t j = i; j + 1 < visible; ++j)
+            {
+                OpenFrame& dst = state->frames[j];
+                const OpenFrame& src = state->frames[j + 1];
+                uint64_t s = dst.seq.load(std::memory_order_relaxed);
+                dst.seq.store(s + 1, std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_release);
+                dst.payload = src.payload;
+                dst.ticks = src.ticks;
+                dst.seq.store(s + 2, std::memory_order_release);
+            }
+            state->depth.store(d - 1, std::memory_order_release);
+            return;
+        }
+    }
 }
 
 static std::vector<ProfileBuffer*> ProfileBuffers()
 {
     std::vector<ProfileBuffer*> out;
-    std::lock_guard<std::mutex> lock(g_ringsMutex);
-    for (Ring* ring : g_rings)
+    std::lock_guard<std::mutex> lock(g_statesMutex);
+    out.reserve(g_states.size());
+    for (ThreadState* state : g_states)
     {
-        if (ProfileBuffer* buf = ring->profile.load(std::memory_order_acquire))
+        if (ProfileBuffer* buf = state->profile.load(std::memory_order_acquire))
         {
             out.push_back(buf);
         }
@@ -192,57 +319,7 @@ private:
     std::unordered_map<FnKey, uint32_t, FnKeyHash> m_ids;
 };
 
-struct FnCacheEntry
-{
-    FnKey key;
-    uint32_t index;
-};
-
-constexpr unsigned kFnCacheBits = 8;
-constexpr size_t kFnCacheSize = size_t{1} << kFnCacheBits;
-
-static thread_local FnCacheEntry tl_fnCache[kFnCacheSize];
-
-static size_t FnCacheSlot(const FnKey& key)
-{
-    return static_cast<size_t>((key.a * kGoldenRatio64) >> (64 - kFnCacheBits));
-}
-
 using ThreadEvents = std::map<uint32_t, std::vector<Event>>;
-
-static bool IsOpening(EventType type)
-{
-    return type == EventType::FunctionEnter || type == EventType::UnmanagedToManaged;
-}
-
-static bool IsClosing(EventType type)
-{
-    return type == EventType::FunctionExit || type == EventType::FunctionTailcall || type == EventType::ManagedToUnmanaged;
-}
-
-static void CloseOpenEvent(ThreadEvents& events, const Event& closing)
-{
-    EventType opening = closing.type == EventType::ManagedToUnmanaged ? EventType::UnmanagedToManaged : EventType::FunctionEnter;
-    auto it = events.find(closing.osThreadId);
-    if (it == events.end())
-    {
-        return;
-    }
-
-    auto& open = it->second;
-    for (size_t i = open.size(); i-- > 0;)
-    {
-        if (open[i].type == opening && open[i].a == closing.a)
-        {
-            open.erase(open.begin() + i);
-            break;
-        }
-    }
-    if (open.empty())
-    {
-        events.erase(it);
-    }
-}
 
 class Tracer final : public ITracer
 {
@@ -299,56 +376,201 @@ public:
         return m_stringChunks[(id - 1) / kStringChunk].load(std::memory_order_relaxed)[(id - 1) % kStringChunk].c_str();
     }
 
-    void Record(const Event& e)
+    inline bool IsProfilingFast() const
     {
-        Ring* ring = CurrentRing();
-        ring->Push(e);
+        return (g_tracerFastFlags.load(std::memory_order_relaxed) & 1u) != 0;
+    }
 
-        if (m_profiling.load(std::memory_order_acquire))
+    TRACER_NOINLINE uint32_t ResolveFnIndexSlow(FnEntry* e)
+    {
+        if (e->resolved.load(std::memory_order_acquire) == 0)
         {
-            RecordProfile(ring, e);
+            ProfilerResolveEntrySlow(e);
         }
+        const FnSym& sym = e->sym;
+        uint32_t index = m_fns.Index(FnKey{e->id, sym.addr, sym.nameId, sym.moduleNameId});
+        if (index != 0)
+        {
+            e->fnIndex.store(index, std::memory_order_relaxed);
+        }
+        return index;
+    }
+
+    static TRACER_NOINLINE ProfileBuffer* AllocateProfileBufferSlow(ThreadState* state)
+    {
+        ProfileBuffer* buf = new ProfileBuffer();
+        state->profile.store(buf, std::memory_order_release);
+        return buf;
+    }
+
+    inline void RecordFunctionProfile(ThreadState* state, EventType type, FnEntry* e, uint64_t ticks)
+    {
+        uint32_t fn = e->fnIndex.load(std::memory_order_relaxed);
+        if (fn == 0) [[unlikely]]
+        {
+            fn = ResolveFnIndexSlow(e);
+            if (fn == 0) [[unlikely]]
+            {
+                return;
+            }
+        }
+
+        ProfileBuffer* buf = state->profile.load(std::memory_order_relaxed);
+        if (buf == nullptr) [[unlikely]]
+        {
+            buf = AllocateProfileBufferSlow(state);
+        }
+
+        state->inProfileWrite.store(1, std::memory_order_relaxed);
+        AsymmetricWriterFence();
+        if ((m_profileSession.load(std::memory_order_relaxed) & 1u) != 0) [[likely]]
+        {
+            buf->AppendFunction(ticks, type, state->osThreadId.load(std::memory_order_relaxed), fn);
+        }
+        state->inProfileWrite.store(0, std::memory_order_release);
+    }
+
+    void RecordEventProfile(ThreadState* state, const Event& e)
+    {
+        ProfileBuffer* buf = state->profile.load(std::memory_order_relaxed);
+        if (buf == nullptr) [[unlikely]]
+        {
+            buf = AllocateProfileBufferSlow(state);
+        }
+
+        state->inProfileWrite.store(1, std::memory_order_relaxed);
+        AsymmetricWriterFence();
+        if ((m_profileSession.load(std::memory_order_relaxed) & 1u) != 0) [[likely]]
+        {
+            buf->AppendEvent(e);
+        }
+        state->inProfileWrite.store(0, std::memory_order_release);
     }
 
     ThreadEvents TakeCrashSnapshot() override
     {
-        std::vector<Ring*> rings;
+        std::vector<ThreadState*> states;
         {
-            std::lock_guard<std::mutex> lock(g_ringsMutex);
-            rings = g_rings;
+            std::lock_guard<std::mutex> lock(g_statesMutex);
+            states = g_states;
         }
 
-        Calib calib = MakeCalib();
-        ThreadEvents out;
-        for (Ring* ring : rings)
+        struct RawFrame
         {
-            uint64_t head = ring->head.load(std::memory_order_acquire);
-            uint64_t first = head > kRingSize ? head - kRingSize : 0;
+            uint32_t osThreadId;
+            uint64_t payload;
+            uint64_t ticks;
+        };
 
-            for (uint64_t ticket = first; ticket < head; ++ticket)
+        std::vector<RawFrame> raw;
+        raw.reserve(256);
+
+        for (ThreadState* state : states)
+        {
+            uint32_t tid = state->osThreadId.load(std::memory_order_acquire);
+            if (tid == 0)
             {
-                Event e;
-                if (!ring->Read(ticket, e))
+                continue;
+            }
+
+            uint32_t d = state->depth.load(std::memory_order_acquire);
+            if (d == 0)
+            {
+                continue;
+            }
+
+            uint32_t count = d < kMaxOpenFrames ? d : kMaxOpenFrames;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const OpenFrame& slot = state->frames[i];
+                uint64_t payload = 0;
+                uint64_t ticks = 0;
+                bool ok = false;
+
+                for (int tries = 0; tries < 64; ++tries)
                 {
+                    uint64_t s1 = slot.seq.load(std::memory_order_acquire);
+                    if ((s1 & 1ULL) != 0)
+                    {
+                        CpuPause();
+                        continue;
+                    }
+                    if (i >= state->depth.load(std::memory_order_acquire) || state->osThreadId.load(std::memory_order_acquire) != tid)
+                    {
+                        break;
+                    }
+
+                    payload = slot.payload;
+                    ticks = slot.ticks;
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    uint64_t s2 = slot.seq.load(std::memory_order_relaxed);
+                    if (s1 == s2 && s1 != 0 && i < state->depth.load(std::memory_order_acquire) && state->osThreadId.load(std::memory_order_acquire) == tid)
+                    {
+                        ok = true;
+                        break;
+                    }
+                }
+
+                if (!ok)
+                {
+                    if (i >= state->depth.load(std::memory_order_acquire) || state->osThreadId.load(std::memory_order_acquire) != tid)
+                    {
+                        break;
+                    }
                     continue;
                 }
-                if (IsClosing(e.type))
-                {
-                    CloseOpenEvent(out, e);
-                }
-                else if (IsOpening(e.type))
-                {
-                    e.timestampNs = calib.ToNs(e.timestampNs);
-                    out[e.osThreadId].push_back(e);
-                }
+
+                raw.push_back(RawFrame{tid, payload, ticks});
             }
+        }
+
+        // Sample calibration anchor AFTER capturing all ticks so every tick <= calib.now.tsc.
+        Calib calib = MakeCalib();
+        ThreadEvents out;
+        for (const RawFrame& frame : raw)
+        {
+            bool isU2M = (frame.payload & 1ULL) != 0;
+            FnEntry* e = reinterpret_cast<FnEntry*>(frame.payload & ~1ULL);
+            if (e == nullptr)
+            {
+                continue;
+            }
+
+            FnSym sym{};
+            if (e->resolved.load(std::memory_order_acquire) != 0)
+            {
+                sym = e->sym;
+            }
+
+            auto& threadVec = out[frame.osThreadId];
+            uint64_t ts = calib.ToNs(frame.ticks);
+            if (!threadVec.empty() && ts <= threadVec.back().timestampNs)
+            {
+                ts = threadVec.back().timestampNs + 1;
+            }
+
+            Event ev{};
+            ev.timestampNs = ts;
+            ev.type = isU2M ? EventType::UnmanagedToManaged : EventType::FunctionEnter;
+            ev.osThreadId = frame.osThreadId;
+            ev.a = e->id;
+            ev.b = sym.addr;
+            ev.nameId = sym.nameId;
+            ev.sourceId = sym.moduleNameId;
+            threadVec.push_back(ev);
         }
         return out;
     }
 
     void StartProfiling() override
     {
-        m_profiling.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(m_controlMutex);
+        if ((m_profileSession.load(std::memory_order_relaxed) & 1u) != 0)
+        {
+            return;
+        }
+        m_profileSession.fetch_add(1, std::memory_order_release);
+        g_tracerFastFlags.fetch_or(1u, std::memory_order_release);
     }
 
     bool WriteProfile(ProfileBlockWriter write, void* context) override
@@ -363,7 +585,6 @@ public:
         std::vector<ProfileBuffer::View> views;
         for (ProfileBuffer* buf : ProfileBuffers())
         {
-            std::lock_guard<std::mutex> lock(buf->mutex);
             ProfileBuffer::View view = buf->Freeze();
             if (!view.Empty())
             {
@@ -373,16 +594,16 @@ public:
 
         Calib calib = MakeCalib();
         uint64_t endOfTraceTicks = 0;
-        for (const ProfileBuffer::View& view : views)
-        {
-            endOfTraceTicks = (std::max)(endOfTraceTicks, view.LastTimestamp());
-        }
 
         ProfileWriter writer(write, context);
         auto resolve = [this](uint32_t index) { return m_fns.Get(index); };
         for (const ProfileBuffer::View& view : views)
         {
             view.ForEach(resolve, [&](const Event& e) {
+                if (e.timestampNs > endOfTraceTicks)
+                {
+                    endOfTraceTicks = e.timestampNs;
+                }
                 writer.Add(e, calib.ToNs(e.timestampNs));
             });
             if (writer.Failed())
@@ -397,23 +618,61 @@ public:
 
     void StopProfiling() override
     {
-        m_profiling.store(false, std::memory_order_release);
-        std::unique_lock<std::shared_mutex> saving(m_saveMutex);
-        for (ProfileBuffer* buf : ProfileBuffers())
+        std::lock_guard<std::mutex> lock(m_controlMutex);
+        if ((m_profileSession.load(std::memory_order_relaxed) & 1u) == 0)
         {
-            std::lock_guard<std::mutex> lock(buf->mutex);
-            buf->Clear();
+            return;
+        }
+
+        g_tracerFastFlags.fetch_and(static_cast<uint8_t>(~1u), std::memory_order_seq_cst);
+        m_profileSession.fetch_add(1, std::memory_order_seq_cst);
+
+        std::unique_lock<std::shared_mutex> saving(m_saveMutex);
+        AsymmetricHeavyBarrier();
+
+        std::vector<ThreadState*> states;
+        {
+            std::lock_guard<std::mutex> slock(g_statesMutex);
+            states = g_states;
+        }
+
+        for (ThreadState* state : states)
+        {
+            uint32_t spins = 0;
+            while (state->inProfileWrite.load(std::memory_order_acquire) != 0)
+            {
+                CpuPause();
+                if (++spins >= 1000)
+                {
+                    std::this_thread::yield();
+                    spins = 0;
+                }
+            }
+            if (ProfileBuffer* buf = state->profile.load(std::memory_order_acquire))
+            {
+                buf->Clear();
+            }
         }
     }
 
     void CustomBegin(const char* name, const char* source) override
     {
-        Record(Event{Ticks(), EventType::CustomBegin, CurrentOsThreadId(), 0, 0, Intern(name != nullptr ? name : ""), Intern(source != nullptr ? source : "")});
+        if (!IsProfilingFast())
+        {
+            return;
+        }
+        ThreadState* state = EnsureThreadState();
+        RecordEventProfile(state, Event{Ticks(), EventType::CustomBegin, state->osThreadId.load(std::memory_order_relaxed), 0, 0, Intern(name != nullptr ? name : ""), Intern(source != nullptr ? source : "")});
     }
 
     void CustomEnd(const char* name) override
     {
-        Record(Event{Ticks(), EventType::CustomEnd, CurrentOsThreadId(), 0, 0, Intern(name != nullptr ? name : ""), 0});
+        if (!IsProfilingFast())
+        {
+            return;
+        }
+        ThreadState* state = EnsureThreadState();
+        RecordEventProfile(state, Event{Ticks(), EventType::CustomEnd, state->osThreadId.load(std::memory_order_relaxed), 0, 0, Intern(name != nullptr ? name : ""), 0});
     }
 
     const char* GetThreadName(uint32_t osThreadId) override
@@ -432,58 +691,8 @@ public:
     }
 
 private:
-    uint32_t FunctionIndex(const Event& e)
-    {
-        FnKey key{e.a, e.b, e.nameId, e.sourceId};
-        FnCacheEntry& cached = tl_fnCache[FnCacheSlot(key)];
-        if (cached.index != 0 && cached.key == key)
-        {
-            return cached.index;
-        }
-
-        uint32_t index = m_fns.Index(key);
-        if (index != 0)
-        {
-            cached = FnCacheEntry{key, index};
-        }
-        return index;
-    }
-
-    void RecordProfile(Ring* ring, const Event& e)
-    {
-        ProfileBuffer* buf = ring->profile.load(std::memory_order_relaxed);
-        if (buf == nullptr)
-        {
-            buf = new ProfileBuffer();
-            ring->profile.store(buf, std::memory_order_release);
-        }
-
-        uint32_t fn = 0;
-        if (IsFunctionEvent(e.type))
-        {
-            fn = FunctionIndex(e);
-            if (fn == 0)
-            {
-                return;
-            }
-        }
-
-        std::lock_guard<std::mutex> lock(buf->mutex);
-        if (!m_profiling.load(std::memory_order_relaxed))
-        {
-            return;
-        }
-        if (fn != 0)
-        {
-            buf->AppendFunction(e.timestampNs, e.type, e.osThreadId, fn);
-        }
-        else
-        {
-            buf->AppendEvent(e);
-        }
-    }
-
-    std::atomic<bool> m_profiling{false};
+    std::mutex m_controlMutex;
+    std::atomic<uint64_t> m_profileSession{0};
     std::shared_mutex m_saveMutex;
     FnTable m_fns;
 
@@ -498,9 +707,158 @@ private:
 
 static Tracer g_tracer;
 
-void RecordEvent(EventType type, uint64_t a, uint64_t b, uint32_t nameId, uint32_t sourceId)
+TRACER_ASM_FUNC void TracerOnEnterSlow(FnEntry* e)
 {
-    g_tracer.Record(Event{Ticks(), type, CurrentOsThreadId(), a, b, nameId, sourceId});
+    if (e->resolved.load(std::memory_order_acquire) == 0) [[unlikely]]
+    {
+        ProfilerResolveEntrySlow(e);
+    }
+
+    ThreadState* state = EnsureThreadState();
+    uint64_t ticks = Ticks();
+    PushOpenFrame(state, reinterpret_cast<uint64_t>(e), ticks);
+
+    if (g_tracer.IsProfilingFast()) [[likely]]
+    {
+        g_tracer.RecordFunctionProfile(state, EventType::FunctionEnter, e, ticks);
+    }
+}
+
+TRACER_ASM_FUNC void TracerOnExitSlow(FnEntry* e)
+{
+    ThreadState* state = EnsureThreadState();
+    uint64_t ticks = Ticks();
+    PopOpenFrame(state);
+
+    if (g_tracer.IsProfilingFast()) [[likely]]
+    {
+        g_tracer.RecordFunctionProfile(state, EventType::FunctionExit, e, ticks);
+    }
+}
+
+TRACER_ASM_FUNC void TracerOnTailcallSlow(FnEntry* e)
+{
+    ThreadState* state = EnsureThreadState();
+    uint64_t ticks = Ticks();
+    PopOpenFrame(state);
+
+    if (g_tracer.IsProfilingFast()) [[likely]]
+    {
+        g_tracer.RecordFunctionProfile(state, EventType::FunctionTailcall, e, ticks);
+    }
+}
+
+void RecordNonFrameEvent(EventType type, uint64_t a, uint64_t b, uint32_t nameId, uint32_t sourceId)
+{
+    if (!g_tracer.IsProfilingFast())
+    {
+        return;
+    }
+    ThreadState* state = EnsureThreadState();
+    g_tracer.RecordEventProfile(state, Event{Ticks(), type, state->osThreadId.load(std::memory_order_relaxed), a, b, nameId, sourceId});
+}
+
+void RecordUnmanagedToManaged(FnEntry* e)
+{
+    if (e->resolved.load(std::memory_order_acquire) == 0)
+    {
+        ProfilerResolveEntrySlow(e);
+    }
+
+    ThreadState* state = EnsureThreadState();
+    uint64_t ticks = Ticks();
+    PushOpenFrame(state, reinterpret_cast<uint64_t>(e) | 1ULL, ticks);
+
+    if (g_tracer.IsProfilingFast())
+    {
+        g_tracer.RecordFunctionProfile(state, EventType::UnmanagedToManaged, e, ticks);
+    }
+}
+
+void RecordManagedToUnmanaged(FnEntry* e)
+{
+    ThreadState* state = EnsureThreadState();
+    PopUnmanagedToManagedFrame(state, e->id);
+
+    if (g_tracer.IsProfilingFast())
+    {
+        g_tracer.RecordFunctionProfile(state, EventType::ManagedToUnmanaged, e, Ticks());
+    }
+}
+
+void TracerOnExceptionUnwindEnter(uint64_t functionId)
+{
+    ThreadState* state = g_tlState;
+    if (state == nullptr)
+    {
+        return;
+    }
+    uint32_t d = state->depth.load(std::memory_order_relaxed);
+    if (d > 0 && d <= kMaxOpenFrames)
+    {
+        uint64_t p = state->frames[d - 1].payload;
+        state->unwindPop = ((p & 1ULL) == 0 && reinterpret_cast<FnEntry*>(p)->id == functionId) ? 1u : 0u;
+    }
+    else
+    {
+        state->unwindPop = 0u;
+    }
+}
+
+void TracerOnExceptionUnwindLeave()
+{
+    ThreadState* state = g_tlState;
+    if (state == nullptr || state->unwindPop == 0u)
+    {
+        return;
+    }
+
+    state->unwindPop = 0u;
+    uint32_t d = state->depth.load(std::memory_order_relaxed);
+    if (d == 0)
+    {
+        return;
+    }
+
+    FnEntry* e = nullptr;
+    if (d <= kMaxOpenFrames)
+    {
+        uint64_t p = state->frames[d - 1].payload;
+        if ((p & 1ULL) == 0)
+        {
+            e = reinterpret_cast<FnEntry*>(p);
+        }
+    }
+
+    state->depth.store(d - 1, std::memory_order_release);
+
+    if (e != nullptr && g_tracer.IsProfilingFast())
+    {
+        g_tracer.RecordFunctionProfile(state, EventType::FunctionExit, e, Ticks());
+    }
+}
+
+FnEntry* TracerTopManagedFunction()
+{
+    ThreadState* state = g_tlState;
+    if (state == nullptr)
+    {
+        return nullptr;
+    }
+    uint32_t d = state->depth.load(std::memory_order_relaxed);
+    if (d == 0 || d > kMaxOpenFrames)
+    {
+        return nullptr;
+    }
+    for (uint32_t i = d; i-- > 0;)
+    {
+        uint64_t p = state->frames[i].payload;
+        if ((p & 1ULL) == 0)
+        {
+            return reinterpret_cast<FnEntry*>(p);
+        }
+    }
+    return nullptr;
 }
 
 uint32_t InternString(std::string_view s)

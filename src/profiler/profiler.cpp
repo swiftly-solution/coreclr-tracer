@@ -12,11 +12,16 @@
 #include <string>
 #include <unordered_map>
 
+extern "C" void STDMETHODCALLTYPE EnterStub3(FunctionIDOrClientID functionId);
+extern "C" void STDMETHODCALLTYPE ExitStub3(FunctionIDOrClientID functionId);
+extern "C" void STDMETHODCALLTYPE TailcallStub3(FunctionIDOrClientID functionId);
+
 static std::atomic<ICorProfilerInfo10*> g_info{nullptr};
 
 template <class C> static std::string ToUtf8(const C* s, size_t n)
 {
     std::string out;
+    out.reserve(n);
     for (size_t i = 0; i < n; ++i)
     {
         uint32_t c = static_cast<uint32_t>(s[i]);
@@ -63,109 +68,143 @@ static std::string ToUtf8(const std::wstring& w)
 
 static std::string ResolveModuleName(ICorProfilerInfo10* info, ModuleID id)
 {
-    std::vector<WCHAR> buf(4096);
+    WCHAR buf[4096];
     ULONG n = 0;
-    if (FAILED(info->GetModuleInfo(id, nullptr, static_cast<ULONG>(buf.size()), &n, buf.data(), nullptr)))
+    if (FAILED(info->GetModuleInfo(id, nullptr, 4096, &n, buf, nullptr)))
     {
         return {};
     }
-    return ToUtf8(buf.data(), n > 0 ? n - 1 : 0);
+    return ToUtf8(buf, n > 0 ? n - 1 : 0);
 }
 
-static bool IsHookedModule(ICorProfilerInfo10* info, ModuleID moduleId)
+struct ModuleCacheEntry
 {
+    uint32_t nameId;
+    bool hooked;
+};
+
+static std::shared_mutex g_symMutex;
+static std::unordered_map<ModuleID, ModuleCacheEntry> g_modules;
+static std::unordered_map<FunctionID, FnEntry*> g_functions;
+static std::unordered_map<ClassID, uint32_t> g_classes;
+static std::mutex g_resolveMutex;
+
+static ModuleCacheEntry GetModuleEntry(ICorProfilerInfo10* info, ModuleID moduleId)
+{
+    {
+        std::shared_lock<std::shared_mutex> lock(g_symMutex);
+        auto it = g_modules.find(moduleId);
+        if (it != g_modules.end())
+        {
+            return it->second;
+        }
+    }
+
     static const char* const kSkipped[] = {"System.", "Microsoft.", "mscorlib", "netstandard"};
 
     std::string path = ResolveModuleName(info, moduleId);
     size_t slash = path.find_last_of("\\/");
     std::string file = slash == std::string::npos ? path : path.substr(slash + 1);
+    bool hooked = true;
     for (const char* prefix : kSkipped)
     {
         if (file.rfind(prefix, 0) == 0)
         {
-            return false;
+            hooked = false;
+            break;
         }
     }
-    return true;
+
+    ModuleCacheEntry entry{hooked ? InternString(path) : 0u, hooked};
+    std::unique_lock<std::shared_mutex> lock(g_symMutex);
+    return g_modules.emplace(moduleId, entry).first->second;
 }
 
-struct FnSym
+static uint64_t QueryCodeAddr(ICorProfilerInfo10* info, FunctionID id)
 {
-    uint64_t addr;
-    uint32_t nameId;
-    uint32_t moduleNameId;
-};
-
-struct FnEntry
-{
-    explicit FnEntry(FunctionID functionId) : id(functionId) {}
-
-    FunctionID id;
-    std::atomic<bool> resolved{false};
-    FnSym sym{};
-};
-
-static std::shared_mutex g_symMutex;
-static std::unordered_map<FunctionID, FnEntry*> g_functions;
-static std::unordered_map<ClassID, uint32_t> g_classes;
-static std::mutex g_resolveMutex;
-
-static FnSym QuerySymbols(FunctionID id)
-{
-    FnSym sym{};
-    ICorProfilerInfo10* info = g_info.load();
-    if (info == nullptr)
-    {
-        return sym;
-    }
-
-    FunctionInfo fn;
-    if (SUCCEEDED(GetFunctionInfo(info, id, fn)))
-    {
-        sym.nameId = InternString(ToUtf8(GetFunctionFullName(fn)));
-        sym.moduleNameId = InternString(ResolveModuleName(info, fn.moduleId));
-    }
-
     ULONG32 count = 0;
     COR_PRF_CODE_INFO code[1] = {};
     if (SUCCEEDED(info->GetCodeInfo2(id, 1, &count, code)) && count > 0)
     {
-        sym.addr = static_cast<uint64_t>(code[0].startAddress);
+        return static_cast<uint64_t>(code[0].startAddress);
     }
-    return sym;
+    return 0;
 }
 
-static const FnSym& ResolveEntrySlow(FnEntry* e)
+// Called inside synchronous CoreCLR callbacks (FunctionMapper / UnmanagedToManaged / ManagedToUnmanaged)
+// where GetModuleMetaData (SYNC entrypoint) is allowed.
+static void PopulateFunctionMetadata(ICorProfilerInfo10* info, FnEntry* e, uint32_t cachedModuleNameId)
 {
     std::lock_guard<std::mutex> lock(g_resolveMutex);
-    if (!e->resolved.load(std::memory_order_relaxed))
+    if (e->sym.nameId == 0)
     {
-        e->sym = QuerySymbols(e->id);
-        if (e->sym.nameId != 0)
+        FunctionInfo fn;
+        if (SUCCEEDED(GetFunctionInfo(info, e->id, fn)))
         {
-            e->resolved.store(true, std::memory_order_release);
+            e->sym.nameId = InternString(ToUtf8(GetFunctionFullName(fn)));
+            if (cachedModuleNameId != 0)
+            {
+                e->sym.moduleNameId = cachedModuleNameId;
+            }
+            else
+            {
+                ModuleCacheEntry mod = GetModuleEntry(info, fn.moduleId);
+                e->sym.moduleNameId = mod.nameId != 0 ? mod.nameId : InternString(ResolveModuleName(info, fn.moduleId));
+            }
         }
+    }
+
+    if (e->sym.addr == 0)
+    {
+        e->sym.addr = QueryCodeAddr(info, e->id);
+    }
+
+    if (e->sym.nameId != 0 && e->sym.addr != 0)
+    {
+        e->resolved.store(1u, std::memory_order_release);
+    }
+}
+
+// Called on first execution from direct fast-path EnterStub3Slow (outside BEGIN_PROFILER_CALLBACK):
+// ONLY calls async-safe GetCodeInfo2 to fill the JITted native code address!
+const FnSym& ProfilerResolveEntrySlow(FnEntry* e)
+{
+    std::lock_guard<std::mutex> lock(g_resolveMutex);
+    if (e->resolved.load(std::memory_order_relaxed) == 0)
+    {
+        ICorProfilerInfo10* info = g_info.load(std::memory_order_acquire);
+        if (info != nullptr && e->sym.addr == 0)
+        {
+            e->sym.addr = QueryCodeAddr(info, e->id);
+        }
+        e->resolved.store(1u, std::memory_order_release);
     }
     return e->sym;
 }
 
 static inline const FnSym& ResolveEntry(FnEntry* e)
 {
-    return e->resolved.load(std::memory_order_acquire) ? e->sym : ResolveEntrySlow(e);
+    return e->resolved.load(std::memory_order_acquire) != 0 ? e->sym : ProfilerResolveEntrySlow(e);
 }
 
-static FnSym ResolveFunction(FunctionID id)
+static FnEntry* GetOrCreateFunctionEntry(FunctionID id)
 {
-    FnEntry* e = nullptr;
     {
         std::shared_lock<std::shared_mutex> lock(g_symMutex);
         auto it = g_functions.find(id);
         if (it != g_functions.end())
         {
-            e = it->second;
+            return it->second;
         }
     }
-    return e != nullptr ? ResolveEntry(e) : QuerySymbols(id);
+
+    std::unique_lock<std::shared_mutex> lock(g_symMutex);
+    FnEntry*& e = g_functions[id];
+    if (e == nullptr)
+    {
+        e = new FnEntry(id);
+    }
+    return e;
 }
 
 static uint32_t ResolveClassNameShared(ClassID id)
@@ -179,7 +218,7 @@ static uint32_t ResolveClassNameShared(ClassID id)
         }
     }
 
-    ICorProfilerInfo10* info = g_info.load();
+    ICorProfilerInfo10* info = g_info.load(std::memory_order_acquire);
     if (info == nullptr)
     {
         return 0;
@@ -211,27 +250,28 @@ static uint32_t ResolveClassName(ClassID id)
     return nameId;
 }
 
-static void RecordFunction(EventType type, FunctionID id, const FnSym& sym)
-{
-    RecordEvent(type, id, sym.addr, sym.nameId, sym.moduleNameId);
-}
-
 static UINT_PTR STDMETHODCALLTYPE FunctionMapper(FunctionID id, void*, BOOL* hook)
 {
-    FunctionInfo fn;
-    ICorProfilerInfo10* info = g_info.load();
-    if (info == nullptr || FAILED(GetFunctionInfo(info, id, fn)) || !IsHookedModule(info, fn.moduleId))
+    ICorProfilerInfo10* info = g_info.load(std::memory_order_acquire);
+    ModuleID moduleId = 0;
+    if (info == nullptr || FAILED(info->GetFunctionInfo2(id, 0, nullptr, &moduleId, nullptr, 0, nullptr, nullptr)))
+    {
+        *hook = FALSE;
+        return 0;
+    }
+
+    ModuleCacheEntry mod = GetModuleEntry(info, moduleId);
+    if (!mod.hooked)
     {
         *hook = FALSE;
         return 0;
     }
 
     *hook = TRUE;
-    std::unique_lock<std::shared_mutex> lock(g_symMutex);
-    FnEntry*& e = g_functions[id];
-    if (e == nullptr)
+    FnEntry* e = GetOrCreateFunctionEntry(id);
+    if (e->resolved.load(std::memory_order_acquire) == 0)
     {
-        e = new FnEntry(id);
+        PopulateFunctionMetadata(info, e, mod.nameId);
     }
     return reinterpret_cast<UINT_PTR>(e);
 }
@@ -262,69 +302,13 @@ uint32_t ProfilerThreadNameId(uint32_t osThreadId)
     return 0;
 }
 
-static constexpr uint32_t kShadowMax = 1024;
-static thread_local FnEntry* tl_stack[kShadowMax];
-static thread_local uint32_t tl_depth = 0;
-static thread_local bool tl_unwindPop = false;
-
-static void ShadowPush(FnEntry* e)
-{
-    if (tl_depth < kShadowMax)
-    {
-        tl_stack[tl_depth] = e;
-    }
-    ++tl_depth;
-}
-
-static void ShadowPop()
-{
-    if (tl_depth > 0)
-    {
-        --tl_depth;
-    }
-}
-
-static FnEntry* ShadowTop()
-{
-    return tl_depth > 0 && tl_depth <= kShadowMax ? tl_stack[tl_depth - 1] : nullptr;
-}
-
-static FnEntry* ToEntry(FunctionIDOrClientID functionId)
-{
-    return reinterpret_cast<FnEntry*>(functionId.clientID);
-}
-
-static void RecordEntry(EventType type, FnEntry* e)
-{
-    RecordFunction(type, e->id, ResolveEntry(e));
-}
-
 static std::mutex g_maskMutex;
 static std::atomic<bool> g_objectTracking{false};
-
-PROFILER_STUB EnterStub(FunctionIDOrClientID functionId, COR_PRF_ELT_INFO)
-{
-    FnEntry* e = ToEntry(functionId);
-    RecordEntry(EventType::FunctionEnter, e);
-    ShadowPush(e);
-}
-
-PROFILER_STUB ExitStub(FunctionIDOrClientID functionId, COR_PRF_ELT_INFO)
-{
-    RecordEntry(EventType::FunctionExit, ToEntry(functionId));
-    ShadowPop();
-}
-
-PROFILER_STUB TailcallStub(FunctionIDOrClientID functionId, COR_PRF_ELT_INFO)
-{
-    RecordEntry(EventType::FunctionTailcall, ToEntry(functionId));
-    ShadowPop();
-}
 
 bool ProfilerSetObjectTracking(bool enabled)
 {
     std::lock_guard<std::mutex> lock(g_maskMutex);
-    ICorProfilerInfo10* info = g_info.load();
+    ICorProfilerInfo10* info = g_info.load(std::memory_order_acquire);
     DWORD mask = 0;
     if (info == nullptr || FAILED(info->GetEventMask(&mask)))
     {
@@ -338,13 +322,13 @@ bool ProfilerSetObjectTracking(bool enabled)
         return false;
     }
 
-    g_objectTracking.store(enabled);
+    g_objectTracking.store(enabled, std::memory_order_release);
     return true;
 }
 
 bool ProfilerObjectTracking()
 {
-    return g_objectTracking.load();
+    return g_objectTracking.load(std::memory_order_acquire);
 }
 
 CorProfiler::CorProfiler() : m_iRefCount(0), m_pCoreProfilerInfo(nullptr) {}
@@ -360,7 +344,7 @@ HRESULT STDMETHODCALLTYPE CorProfiler::Initialize(IUnknown* pICorProfilerInfoUnk
     {
         return E_FAIL;
     }
-    g_info.store(m_pCoreProfilerInfo);
+    g_info.store(m_pCoreProfilerInfo, std::memory_order_release);
 
     constexpr DWORD kEventMask = COR_PRF_MONITOR_ENTERLEAVE | COR_PRF_MONITOR_THREADS | COR_PRF_MONITOR_CODE_TRANSITIONS | COR_PRF_MONITOR_EXCEPTIONS /*| COR_PRF_ENABLE_OBJECT_ALLOCATED*/;
 
@@ -369,12 +353,12 @@ HRESULT STDMETHODCALLTYPE CorProfiler::Initialize(IUnknown* pICorProfilerInfoUnk
         return E_FAIL;
     }
 
-    return m_pCoreProfilerInfo->SetEnterLeaveFunctionHooks3WithInfo(EnterStub, ExitStub, TailcallStub);
+    return m_pCoreProfilerInfo->SetEnterLeaveFunctionHooks3(EnterStub3, ExitStub3, TailcallStub3);
 }
 
 HRESULT STDMETHODCALLTYPE CorProfiler::Shutdown()
 {
-    g_info.store(nullptr);
+    g_info.store(nullptr, std::memory_order_release);
     if (m_pCoreProfilerInfo != nullptr)
     {
         m_pCoreProfilerInfo->Release();
@@ -389,7 +373,7 @@ HRESULT STDMETHODCALLTYPE CorProfiler::ThreadCreated(ThreadID threadId)
         std::lock_guard<std::mutex> lock(g_threadMutex);
         g_threads.try_emplace(threadId);
     }
-    RecordEvent(EventType::ThreadCreated, threadId);
+    RecordNonFrameEvent(EventType::ThreadCreated, threadId);
     return S_OK;
 }
 
@@ -405,7 +389,7 @@ HRESULT STDMETHODCALLTYPE CorProfiler::ThreadDestroyed(ThreadID threadId)
             g_threads.erase(it);
         }
     }
-    RecordEvent(EventType::ThreadDestroyed, threadId, t.osId, t.nameId);
+    RecordNonFrameEvent(EventType::ThreadDestroyed, threadId, t.osId, t.nameId);
     return S_OK;
 }
 
@@ -418,7 +402,7 @@ HRESULT STDMETHODCALLTYPE CorProfiler::ThreadAssignedToOSThread(ThreadID managed
         t.osId = osThreadId;
         nameId = t.nameId;
     }
-    RecordEvent(EventType::ThreadAssignedToOSThread, managedThreadId, osThreadId, nameId);
+    RecordNonFrameEvent(EventType::ThreadAssignedToOSThread, managedThreadId, osThreadId, nameId);
     return S_OK;
 }
 
@@ -437,15 +421,23 @@ HRESULT STDMETHODCALLTYPE CorProfiler::ThreadNameChanged(ThreadID threadId, ULON
         t.nameId = nameId;
         osId = t.osId;
     }
-    RecordEvent(EventType::ThreadNameChanged, threadId, osId, nameId);
+    RecordNonFrameEvent(EventType::ThreadNameChanged, threadId, osId, nameId);
     return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE CorProfiler::UnmanagedToManagedTransition(FunctionID functionId, COR_PRF_TRANSITION_REASON reason)
 {
-    if (reason == COR_PRF_TRANSITION_CALL)
+    if (reason == COR_PRF_TRANSITION_CALL && functionId != 0)
     {
-        RecordFunction(EventType::UnmanagedToManaged, functionId, ResolveFunction(functionId));
+        FnEntry* e = GetOrCreateFunctionEntry(functionId);
+        if (e->resolved.load(std::memory_order_acquire) == 0)
+        {
+            if (ICorProfilerInfo10* info = g_info.load(std::memory_order_acquire))
+            {
+                PopulateFunctionMetadata(info, e, 0);
+            }
+        }
+        RecordUnmanagedToManaged(e);
     }
     return S_OK;
 }
@@ -454,7 +446,15 @@ HRESULT STDMETHODCALLTYPE CorProfiler::ManagedToUnmanagedTransition(FunctionID f
 {
     if (reason == COR_PRF_TRANSITION_RETURN && functionId != 0)
     {
-        RecordFunction(EventType::ManagedToUnmanaged, functionId, ResolveFunction(functionId));
+        FnEntry* e = GetOrCreateFunctionEntry(functionId);
+        if (e->resolved.load(std::memory_order_acquire) == 0)
+        {
+            if (ICorProfilerInfo10* info = g_info.load(std::memory_order_acquire))
+            {
+                PopulateFunctionMetadata(info, e, 0);
+            }
+        }
+        RecordManagedToUnmanaged(e);
     }
     return S_OK;
 }
@@ -468,30 +468,19 @@ HRESULT STDMETHODCALLTYPE CorProfiler::ObjectAllocated(ObjectID objectId, ClassI
 
     SIZE_T size = 0;
     m_pCoreProfilerInfo->GetObjectSize2(objectId, &size);
-    FnEntry* source = ShadowTop();
-    RecordEvent(EventType::ObjectAllocated, objectId, size, ResolveClassName(classId), source != nullptr ? ResolveEntry(source).nameId : 0);
+    FnEntry* source = TracerTopManagedFunction();
+    RecordNonFrameEvent(EventType::ObjectAllocated, objectId, size, ResolveClassName(classId), source != nullptr ? ResolveEntry(source).nameId : 0);
     return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE CorProfiler::ExceptionUnwindFunctionEnter(FunctionID functionId)
 {
-    FnEntry* top = ShadowTop();
-    tl_unwindPop = top != nullptr && top->id == functionId;
+    TracerOnExceptionUnwindEnter(functionId);
     return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE CorProfiler::ExceptionUnwindFunctionLeave()
 {
-    if (!tl_unwindPop)
-    {
-        return S_OK;
-    }
-
-    tl_unwindPop = false;
-    if (FnEntry* e = ShadowTop())
-    {
-        RecordEntry(EventType::FunctionExit, e);
-    }
-    ShadowPop();
+    TracerOnExceptionUnwindLeave();
     return S_OK;
 }
