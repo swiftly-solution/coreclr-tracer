@@ -187,6 +187,17 @@ static inline const FnSym& ResolveEntry(FnEntry* e)
     return e->resolved.load(std::memory_order_acquire) != 0 ? e->sym : ProfilerResolveEntrySlow(e);
 }
 
+FnEntry* ProfilerFindHookedFunction(uint64_t functionId)
+{
+    std::shared_lock<std::shared_mutex> lock(g_symMutex);
+    auto it = g_functions.find(functionId);
+    if (it != g_functions.end() && it->second->hooked.load(std::memory_order_acquire) != 0)
+    {
+        return it->second;
+    }
+    return nullptr;
+}
+
 static FnEntry* GetOrCreateFunctionEntry(FunctionID id)
 {
     {
@@ -269,6 +280,7 @@ static UINT_PTR STDMETHODCALLTYPE FunctionMapper(FunctionID id, void*, BOOL* hoo
 
     *hook = TRUE;
     FnEntry* e = GetOrCreateFunctionEntry(id);
+    e->hooked.store(1u, std::memory_order_release);
     if (e->resolved.load(std::memory_order_acquire) == 0)
     {
         PopulateFunctionMetadata(info, e, mod.nameId);

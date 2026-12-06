@@ -104,15 +104,43 @@ static uint32_t QueryOsThreadId()
 #endif
 }
 
+static constexpr uint32_t kStateChunk = 256;
+static constexpr uint32_t kStateChunks = 1024;
+
 static std::mutex g_statesMutex;
-static std::vector<ThreadState*> g_states;
+static std::atomic<uint32_t> g_stateCount{0};
+static std::atomic<ThreadState**> g_stateChunks[kStateChunks]{};
 static std::vector<ThreadState*> g_freeStates;
+
+static void RegisterThreadStateLocked(ThreadState* state)
+{
+    uint32_t idx = g_stateCount.load(std::memory_order_relaxed);
+    if (idx >= kStateChunk * kStateChunks)
+    {
+        return;
+    }
+    ThreadState** chunk = g_stateChunks[idx / kStateChunk].load(std::memory_order_relaxed);
+    if (chunk == nullptr)
+    {
+        chunk = new ThreadState*[kStateChunk]{};
+        g_stateChunks[idx / kStateChunk].store(chunk, std::memory_order_release);
+    }
+    chunk[idx % kStateChunk] = state;
+    g_stateCount.store(idx + 1, std::memory_order_release);
+}
+
+static inline ThreadState* GetRegisteredThreadState(uint32_t idx)
+{
+    ThreadState** chunk = g_stateChunks[idx / kStateChunk].load(std::memory_order_acquire);
+    return chunk != nullptr ? chunk[idx % kStateChunk] : nullptr;
+}
 
 static void ReleaseThreadState(ThreadState* state)
 {
     state->depth.store(0, std::memory_order_release);
     state->osThreadId.store(0, std::memory_order_release);
     state->unwindPop = 0;
+    state->unwindEntry = nullptr;
 
     std::lock_guard<std::mutex> lock(g_statesMutex);
     g_freeStates.push_back(state);
@@ -148,11 +176,12 @@ static TRACER_NOINLINE ThreadState* AcquireThreadStateSlow()
         else
         {
             state = new ThreadState();
-            g_states.push_back(state);
+            RegisterThreadStateLocked(state);
         }
     }
     state->depth.store(0, std::memory_order_relaxed);
     state->unwindPop = 0;
+    state->unwindEntry = nullptr;
     state->osThreadId.store(tid, std::memory_order_release);
     tl_stateGuard.armed = true;
     g_tlState = state;
@@ -237,11 +266,16 @@ static void PopUnmanagedToManagedFrame(ThreadState* state, uint64_t functionId)
 
 static std::vector<ProfileBuffer*> ProfileBuffers()
 {
+    uint32_t count = g_stateCount.load(std::memory_order_acquire);
     std::vector<ProfileBuffer*> out;
-    std::lock_guard<std::mutex> lock(g_statesMutex);
-    out.reserve(g_states.size());
-    for (ThreadState* state : g_states)
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; ++i)
     {
+        ThreadState* state = GetRegisteredThreadState(i);
+        if (state == nullptr)
+        {
+            continue;
+        }
         if (ProfileBuffer* buf = state->profile.load(std::memory_order_acquire))
         {
             out.push_back(buf);
@@ -423,7 +457,7 @@ public:
 
         state->inProfileWrite.store(1, std::memory_order_relaxed);
         AsymmetricWriterFence();
-        if ((m_profileSession.load(std::memory_order_relaxed) & 1u) != 0) [[likely]]
+        if ((m_profileSession.load(std::memory_order_acquire) & 1u) != 0) [[likely]]
         {
             buf->AppendFunction(ticks, type, state->osThreadId.load(std::memory_order_relaxed), fn);
         }
@@ -440,7 +474,7 @@ public:
 
         state->inProfileWrite.store(1, std::memory_order_relaxed);
         AsymmetricWriterFence();
-        if ((m_profileSession.load(std::memory_order_relaxed) & 1u) != 0) [[likely]]
+        if ((m_profileSession.load(std::memory_order_acquire) & 1u) != 0) [[likely]]
         {
             buf->AppendEvent(e);
         }
@@ -449,11 +483,7 @@ public:
 
     ThreadEvents TakeCrashSnapshot() override
     {
-        std::vector<ThreadState*> states;
-        {
-            std::lock_guard<std::mutex> lock(g_statesMutex);
-            states = g_states;
-        }
+        uint32_t stateCount = g_stateCount.load(std::memory_order_acquire);
 
         struct RawFrame
         {
@@ -465,8 +495,13 @@ public:
         std::vector<RawFrame> raw;
         raw.reserve(256);
 
-        for (ThreadState* state : states)
+        for (uint32_t idx = 0; idx < stateCount; ++idx)
         {
+            ThreadState* state = GetRegisteredThreadState(idx);
+            if (state == nullptr)
+            {
+                continue;
+            }
             uint32_t tid = state->osThreadId.load(std::memory_order_acquire);
             if (tid == 0)
             {
@@ -630,14 +665,19 @@ public:
         std::unique_lock<std::shared_mutex> saving(m_saveMutex);
         AsymmetricHeavyBarrier();
 
-        std::vector<ThreadState*> states;
+        uint32_t stateCount = 0;
         {
             std::lock_guard<std::mutex> slock(g_statesMutex);
-            states = g_states;
+            stateCount = g_stateCount.load(std::memory_order_acquire);
         }
 
-        for (ThreadState* state : states)
+        for (uint32_t idx = 0; idx < stateCount; ++idx)
         {
+            ThreadState* state = GetRegisteredThreadState(idx);
+            if (state == nullptr)
+            {
+                continue;
+            }
             uint32_t spins = 0;
             while (state->inProfileWrite.load(std::memory_order_acquire) != 0)
             {
@@ -793,15 +833,40 @@ void TracerOnExceptionUnwindEnter(uint64_t functionId)
     {
         return;
     }
+
     uint32_t d = state->depth.load(std::memory_order_relaxed);
-    if (d > 0 && d <= kMaxOpenFrames)
+    if (d == 0)
+    {
+        state->unwindPop = 0u;
+        state->unwindEntry = nullptr;
+        return;
+    }
+
+    if (d <= kMaxOpenFrames)
     {
         uint64_t p = state->frames[d - 1].payload;
-        state->unwindPop = ((p & 1ULL) == 0 && reinterpret_cast<FnEntry*>(p)->id == functionId) ? 1u : 0u;
+        if ((p & 1ULL) == 0 && reinterpret_cast<FnEntry*>(p)->id == functionId)
+        {
+            state->unwindPop = 1u;
+            state->unwindEntry = reinterpret_cast<FnEntry*>(p);
+            return;
+        }
+        state->unwindPop = 0u;
+        state->unwindEntry = nullptr;
+        return;
+    }
+
+    // Recursion exceeded kMaxOpenFrames: check if this unwinding frame is a hooked function
+    // so depth unwinds cleanly back down through kMaxOpenFrames without getting permanently stuck.
+    if (FnEntry* e = ProfilerFindHookedFunction(functionId))
+    {
+        state->unwindPop = 1u;
+        state->unwindEntry = e;
     }
     else
     {
         state->unwindPop = 0u;
+        state->unwindEntry = nullptr;
     }
 }
 
@@ -813,21 +878,14 @@ void TracerOnExceptionUnwindLeave()
         return;
     }
 
+    FnEntry* e = state->unwindEntry;
     state->unwindPop = 0u;
+    state->unwindEntry = nullptr;
+
     uint32_t d = state->depth.load(std::memory_order_relaxed);
     if (d == 0)
     {
         return;
-    }
-
-    FnEntry* e = nullptr;
-    if (d <= kMaxOpenFrames)
-    {
-        uint64_t p = state->frames[d - 1].payload;
-        if ((p & 1ULL) == 0)
-        {
-            e = reinterpret_cast<FnEntry*>(p);
-        }
     }
 
     state->depth.store(d - 1, std::memory_order_release);

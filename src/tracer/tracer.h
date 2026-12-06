@@ -24,6 +24,7 @@ struct FnEntry
     std::atomic<uint32_t> resolved{0};
     std::atomic<uint32_t> fnIndex{0};
     FnSym sym{};
+    std::atomic<uint8_t> hooked{0};
 };
 
 static_assert(offsetof(FnEntry, id) == 0, "FnEntry::id offset used by ELT3 asm");
@@ -52,7 +53,8 @@ struct alignas(64) ThreadState
     std::atomic<uint32_t> inProfileWrite{0};
     uint32_t unwindPop{0};
     std::atomic<ProfileBuffer*> profile{nullptr};
-    uint64_t pad[5]{};
+    FnEntry* unwindEntry{nullptr};
+    uint64_t pad[4]{};
     OpenFrame frames[kMaxOpenFrames];
 };
 
@@ -100,6 +102,7 @@ TRACER_ASM_FUNC void TracerOnTailcallSlow(FnEntry* e);
 
 // Profiler-provided symbol resolver (called only on first execution of an unresolved FnEntry)
 TRACER_NOINLINE_DECL const FnSym& ProfilerResolveEntrySlow(FnEntry* e);
+TRACER_NOINLINE_DECL FnEntry* ProfilerFindHookedFunction(uint64_t functionId);
 
 // Event & open-frame operations used by CorProfiler callbacks
 void RecordNonFrameEvent(EventType type, uint64_t a = 0, uint64_t b = 0, uint32_t nameId = 0, uint32_t sourceId = 0);

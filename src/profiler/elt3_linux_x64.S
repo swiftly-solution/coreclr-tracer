@@ -34,9 +34,8 @@ EnterStub3:
 
     push rax
     .cfi_adjust_cfa_offset 8
-    push rdx
-    .cfi_adjust_cfa_offset 8
 
+    # %rsp % 16 == 0 here (entry %rsp % 16 == 8 minus 8-byte push rax), matching SysV TLSDESC psABI.
     # TLSDESC clobbers only rax and flags; preserves all other GPR/XMM/YMM/ZMM registers.
     lea rax, [rip + g_tlState@tlsdesc]
     call [rax + g_tlState@tlscall]
@@ -47,6 +46,10 @@ EnterStub3:
     mov r11d, dword ptr [r10 + TS_DEPTH_OFF]
     cmp r11d, MAX_OPEN_FRAMES
     jae .Lenter_overflow
+
+    .cfi_remember_state
+    push rdx
+    .cfi_adjust_cfa_offset 8
 
     rdtsc
     shl rdx, 32
@@ -65,7 +68,6 @@ EnterStub3:
     mov qword ptr [rdx], r11
     add dword ptr [r10 + TS_DEPTH_OFF], 1
 
-    .cfi_remember_state
     pop rdx
     .cfi_adjust_cfa_offset -8
     pop rax
@@ -77,16 +79,12 @@ EnterStub3:
     .cfi_remember_state
     inc r11d
     mov dword ptr [r10 + TS_DEPTH_OFF], r11d
-    pop rdx
-    .cfi_adjust_cfa_offset -8
     pop rax
     .cfi_adjust_cfa_offset -8
     ret
 
 .Lenter_init_slow:
     .cfi_restore_state
-    pop rdx
-    .cfi_adjust_cfa_offset -8
     pop rax
     .cfi_adjust_cfa_offset -8
     jmp EnterStub3Slow
@@ -164,11 +162,14 @@ ExitStub3:
     test byte ptr [rip + g_tracerFastFlags], 1
     jnz ExitStub3Slow
 
-    mov r8, rax
+    push rax
+    .cfi_adjust_cfa_offset 8
+    # %rsp % 16 == 0 at TLSDESC call (entry %rsp % 16 == 8 minus 8-byte push rax).
     lea rax, [rip + g_tlState@tlsdesc]
     call [rax + g_tlState@tlscall]
     mov r10, qword ptr fs:[rax]
-    mov rax, r8
+    pop rax
+    .cfi_adjust_cfa_offset -8
     test r10, r10
     jz .Lexit_done
     mov r11d, dword ptr [r10 + TS_DEPTH_OFF]
@@ -223,11 +224,14 @@ TailcallStub3:
     test byte ptr [rip + g_tracerFastFlags], 1
     jnz TailcallStub3Slow
 
-    mov r8, rax
+    push rax
+    .cfi_adjust_cfa_offset 8
+    # %rsp % 16 == 0 at TLSDESC call (entry %rsp % 16 == 8 minus 8-byte push rax).
     lea rax, [rip + g_tlState@tlsdesc]
     call [rax + g_tlState@tlscall]
     mov r10, qword ptr fs:[rax]
-    mov rax, r8
+    pop rax
+    .cfi_adjust_cfa_offset -8
     test r10, r10
     jz .Ltailcall_done
     mov r11d, dword ptr [r10 + TS_DEPTH_OFF]
