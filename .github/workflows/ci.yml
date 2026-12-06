@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - fix/**
+      - feat/**
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build coreclr-tracer (Release)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          xmake f -P . -m release -y
+          xmake build -P . -v -y
+
+      - name: Build Test.csproj (Release + Debug)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet build test/Test.csproj -c Release
+          dotnet build test/Test.csproj -c Debug
+
+      - name: Run Test.csproj under coreclr-tracer.dll (Release + Debug)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dll = (Resolve-Path "build\windows\x64\release\coreclr-tracer.dll").Path
+          Write-Host "Testing profiler: $dll"
+          $env:CORECLR_ENABLE_PROFILING = "1"
+          $env:CORECLR_PROFILER = "{2e7d6025-9ef7-4942-b35e-4a9d3c4aa024}"
+          $env:CORECLR_PROFILER_PATH = $dll
+
+          Write-Host "=== Release ==="
+          dotnet test/bin/Release/net10.0/Test.dll
+
+          Write-Host "=== Debug ==="
+          dotnet test/bin/Debug/net10.0/Test.dll
+
+  linux-steamrt3-build:
+    runs-on: ubuntu-latest
+    container:
+      image: registry.gitlab.steamos.cloud/steamrt/sniper/sdk
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Build coreclr-tracer (SteamRT3 gcc-14 Release)
+        run: |
+          xmake f -P . -m release --cc=gcc-14 --cxx=g++-14 --ld=g++-14 --sh=g++-14 -y
+          xmake build -P . -v -y
+
+      - name: Audit ELF compatibility
+        run: |
+          SO="build/linux/x64/release/libcoreclr-tracer.so"
+          ls -lh "$SO"
+          readelf -d "$SO"
+          if readelf -d "$SO" | grep -q "STATIC_TLS"; then
+            echo "ERROR: STATIC_TLS flag detected!"
+            exit 1
+          fi
+          readelf -V "$SO"
+          if objdump -d "$SO" | grep -E '\b(vmov|vpxor|vpadd|vzero|tzcnt|lzcnt|popcnt|andn|bextr|shrx|shlx|sarx|zmm|ymm)'; then
+            echo "ERROR: non-baseline x86-64 instructions detected!"
+            exit 1
+          fi
+
+      - name: Upload SteamRT3 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coreclr-tracer-linux-steamrt3
+          path: build/linux/x64/release/libcoreclr-tracer.so
+          if-no-files-found: error
+
+  linux-steamrt3-test:
+    needs: linux-steamrt3-build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download SteamRT3 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: coreclr-tracer-linux-steamrt3
+          path: dist
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build Test.csproj (Release + Debug)
+        run: |
+          dotnet build test/Test.csproj -c Release
+          dotnet build test/Test.csproj -c Debug
+
+      - name: Run Test.csproj against SteamRT3 build (Release + Debug)
+        run: |
+          SO="$(realpath dist/libcoreclr-tracer.so)"
+          echo "Testing SteamRT3 profiler: $SO"
+          export CORECLR_ENABLE_PROFILING=1
+          export CORECLR_PROFILER="{2e7d6025-9ef7-4942-b35e-4a9d3c4aa024}"
+          export CORECLR_PROFILER_PATH="$SO"
+
+          echo "=== Release ==="
+          dotnet test/bin/Release/net10.0/Test.dll
+
+          echo "=== Debug ==="
+          dotnet test/bin/Debug/net10.0/Test.dll
