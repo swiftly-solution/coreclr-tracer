@@ -16,6 +16,9 @@ target("coreclr-tracer")
 
     if is_plat("windows") then
         add_files("src/*.def")
+        add_files("src/profiler/elt3_win_x64.asm")
+    else
+        add_files("src/profiler/elt3_linux_x64.S")
     end
 
     if is_plat("windows") then
@@ -24,7 +27,7 @@ target("coreclr-tracer")
         add_ldflags("/OPT:REF", "/OPT:ICF", "/DEBUG:NONE", {force = true})
     else
         add_defines("HOST_AMD64")
-        add_cxflags("-ffunction-sections", "-fdata-sections", {force = true})
+        add_cxflags("-ffunction-sections", "-fdata-sections", "-mtls-dialect=gnu2", {force = true})
         add_ldflags("-Wl,--gc-sections", "-s", {force = true})
     end
 

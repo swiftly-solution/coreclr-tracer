@@ -3,10 +3,10 @@
 
 #include "../shared/api.h"
 #include "varint.h"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <mutex>
 
 struct FnKey
 {
@@ -50,17 +50,12 @@ public:
     public:
         template <class ResolveFunction, class Emit> void ForEach(ResolveFunction&& resolveFunction, Emit&& emit) const
         {
-            for (const Chunk* chunk = m_head; chunk != nullptr; chunk = chunk == m_tail ? nullptr : chunk->next)
+            for (const Chunk* chunk = m_head; chunk != nullptr; chunk = chunk == m_tail ? nullptr : chunk->next.load(std::memory_order_acquire))
             {
                 const uint8_t* in = chunk->data;
-                const uint8_t* end = in + (chunk == m_tail ? m_tailBytes : chunk->usedBytes);
+                const uint8_t* end = in + (chunk == m_tail ? m_tailBytes : chunk->usedBytes.load(std::memory_order_acquire));
                 DecodeChunk(*chunk, in, end, resolveFunction, emit);
             }
-        }
-
-        uint64_t LastTimestamp() const
-        {
-            return m_lastTimestamp;
         }
 
         bool Empty() const
@@ -74,10 +69,7 @@ public:
         const Chunk* m_head = nullptr;
         const Chunk* m_tail = nullptr;
         uint32_t m_tailBytes = 0;
-        uint64_t m_lastTimestamp = 0;
     };
-
-    std::mutex mutex;
 
     ProfileBuffer() = default;
     ProfileBuffer(const ProfileBuffer&) = delete;
@@ -88,6 +80,8 @@ public:
         Clear();
     }
 
+    // Single-writer lock-free append. Safe concurrently with Freeze().
+    // Synchronization against Clear() is guaranteed externally via asymmetric barrier + inProfileWrite.
     void AppendFunction(uint64_t timestamp, EventType type, uint32_t threadId, uint32_t functionIndex)
     {
         uint8_t* out = BeginRecord(timestamp, threadId, type);
@@ -95,7 +89,7 @@ public:
         {
             return;
         }
-        out = WriteVarint(out, functionIndex);
+        out = WriteVarint32(out, functionIndex);
         EndRecord(out, timestamp);
     }
 
@@ -108,32 +102,42 @@ public:
         }
         out = WriteVarint(out, e.a);
         out = WriteVarint(out, e.b);
-        out = WriteVarint(out, e.nameId);
-        out = WriteVarint(out, e.sourceId);
+        out = WriteVarint32(out, e.nameId);
+        out = WriteVarint32(out, e.sourceId);
         EndRecord(out, e.timestampNs);
     }
 
+    // Lock-free snapshot of all chunks & bytes published so far.
     View Freeze() const
     {
         View view;
-        view.m_head = m_head;
-        view.m_tail = m_tail;
-        view.m_tailBytes = m_tail != nullptr ? m_tail->usedBytes : 0;
-        view.m_lastTimestamp = m_lastTimestamp;
+        const Chunk* tail = m_tail.load(std::memory_order_acquire);
+        if (tail == nullptr)
+        {
+            return view;
+        }
+        const Chunk* head = m_head.load(std::memory_order_acquire);
+        uint32_t tailBytes = tail->usedBytes.load(std::memory_order_acquire);
+        view.m_head = head;
+        view.m_tail = tail;
+        view.m_tailBytes = tailBytes;
         return view;
     }
 
+    // Must be called only when no writer or View reader is active.
     void Clear()
     {
-        Chunk* chunk = m_head;
+        Chunk* chunk = m_head.load(std::memory_order_relaxed);
         while (chunk != nullptr)
         {
-            Chunk* next = chunk->next;
+            Chunk* next = chunk->next.load(std::memory_order_relaxed);
             std::free(chunk);
             chunk = next;
         }
-        m_head = nullptr;
-        m_tail = nullptr;
+        m_head.store(nullptr, std::memory_order_relaxed);
+        m_tail.store(nullptr, std::memory_order_relaxed);
+        m_tailLocal = nullptr;
+        m_tailUsed = 0;
         m_lastTimestamp = 0;
         m_lastThreadId = 0;
     }
@@ -152,8 +156,8 @@ private:
 
     struct Chunk
     {
-        Chunk* next;
-        uint32_t usedBytes;
+        std::atomic<Chunk*> next;
+        std::atomic<uint32_t> usedBytes;
         uint32_t threadId;
         uint64_t firstTimestamp;
         uint8_t data[kChunkBytes - kChunkHeaderBytes];
@@ -227,7 +231,13 @@ private:
         }
     }
 
-    Chunk* AddChunk(uint64_t timestamp, uint32_t threadId)
+#ifdef _WIN32
+#define PROFILE_BUFFER_NOINLINE __declspec(noinline)
+#else
+#define PROFILE_BUFFER_NOINLINE __attribute__((noinline))
+#endif
+
+    PROFILE_BUFFER_NOINLINE Chunk* AddChunk(uint64_t timestamp, uint32_t threadId)
     {
         Chunk* chunk = static_cast<Chunk*>(std::malloc(sizeof(Chunk)));
         if (chunk == nullptr)
@@ -235,60 +245,64 @@ private:
             return nullptr;
         }
 
-        chunk->next = nullptr;
-        chunk->usedBytes = 0;
+        chunk->next.store(nullptr, std::memory_order_relaxed);
+        chunk->usedBytes.store(0, std::memory_order_relaxed);
         chunk->threadId = threadId;
         chunk->firstTimestamp = timestamp;
 
-        if (m_tail != nullptr)
+        if (m_tailLocal != nullptr)
         {
-            m_tail->next = chunk;
+            m_tailLocal->next.store(chunk, std::memory_order_release);
         }
         else
         {
-            m_head = chunk;
+            m_head.store(chunk, std::memory_order_release);
         }
-        m_tail = chunk;
+        m_tailLocal = chunk;
+        m_tailUsed = 0;
+        m_tail.store(chunk, std::memory_order_release);
 
         m_lastTimestamp = timestamp;
         m_lastThreadId = threadId;
         return chunk;
     }
 
-    uint8_t* BeginRecord(uint64_t timestamp, uint32_t threadId, EventType type)
+    inline uint8_t* BeginRecord(uint64_t timestamp, uint32_t threadId, EventType type)
     {
         uint64_t encodedDelta = ZigzagEncode(static_cast<int64_t>(timestamp - m_lastTimestamp));
 
-        bool needsNewChunk = m_tail == nullptr || m_tail->usedBytes + kMaxRecordBytes > sizeof(m_tail->data) || !DeltaFitsInHead(encodedDelta);
-        if (needsNewChunk)
+        bool needsNewChunk = m_tailLocal == nullptr || m_tailUsed + kMaxRecordBytes > sizeof(m_tailLocal->data) || !DeltaFitsInHead(encodedDelta);
+        if (needsNewChunk) [[unlikely]]
         {
-            if (AddChunk(timestamp, threadId) == nullptr)
+            if (AddChunk(timestamp, threadId) == nullptr) [[unlikely]]
             {
                 return nullptr;
             }
             encodedDelta = 0;
         }
-        else if (threadId != m_lastThreadId)
+
+        uint8_t* out = m_tailLocal->data + m_tailUsed;
+        if (threadId != m_lastThreadId) [[unlikely]]
         {
-            uint8_t* out = m_tail->data + m_tail->usedBytes;
-            out = WriteVarint(out, kThreadSwitchTag);
-            out = WriteVarint(out, threadId);
-            m_tail->usedBytes = static_cast<uint32_t>(out - m_tail->data);
+            out = WriteVarint32(out, kThreadSwitchTag);
+            out = WriteVarint32(out, threadId);
             m_lastThreadId = threadId;
         }
 
-        uint8_t* out = m_tail->data + m_tail->usedBytes;
         return WriteVarint(out, MakeHead(encodedDelta, static_cast<uint32_t>(type)));
     }
 
-    void EndRecord(uint8_t* recordEnd, uint64_t timestamp)
+    inline void EndRecord(uint8_t* recordEnd, uint64_t timestamp)
     {
-        m_tail->usedBytes = static_cast<uint32_t>(recordEnd - m_tail->data);
+        m_tailUsed = static_cast<uint32_t>(recordEnd - m_tailLocal->data);
         m_lastTimestamp = timestamp;
+        m_tailLocal->usedBytes.store(m_tailUsed, std::memory_order_release);
     }
 
-    Chunk* m_head = nullptr;
-    Chunk* m_tail = nullptr;
+    std::atomic<Chunk*> m_head{nullptr};
+    std::atomic<Chunk*> m_tail{nullptr};
+    Chunk* m_tailLocal = nullptr;
+    uint32_t m_tailUsed = 0;
     uint64_t m_lastTimestamp = 0;
     uint32_t m_lastThreadId = 0;
 };
